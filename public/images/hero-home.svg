@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 450" width="800" height="450">
+  <defs>
+    <linearGradient id="wall" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFF7E4"/>
+      <stop offset="100%" stop-color="#FDF0D5"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#D4ECFA"/>
+      <stop offset="100%" stop-color="#FFF4D1"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 背景墙与地板 -->
+  <rect width="800" height="450" fill="url(#wall)"/>
+  <rect y="330" width="800" height="120" fill="#F2DEC1"/>
+  <line x1="0" y1="330" x2="800" y2="330" stroke="#4A3B32" stroke-width="3"/>
+
+  <!-- 阳光窗户 -->
+  <rect x="65" y="48" width="175" height="175" rx="22" fill="url(#sky)" stroke="#4A3B32" stroke-width="3.5"/>
+  <circle cx="195" cy="92" r="24" fill="#FFE07D" stroke="#4A3B32" stroke-width="2.5"/>
+  <path d="M88 158 Q110 138 136 156 Q160 142 184 162 L238 162 L238 221 L67 221 L67 162 Z" fill="#CCEAD6" stroke="#4A3B32" stroke-width="2.5"/>
+  <line x1="152" y1="48" x2="152" y2="223" stroke="#4A3B32" stroke-width="3"/>
+  <line x1="65" y1="138" x2="240" y2="138" stroke="#4A3B32" stroke-width="3"/>
+
+  <!-- 飘浮的金币与小星星 -->
+  <g stroke="#4A3B32" stroke-width="2.5">
+    <circle cx="325" cy="76" r="22" fill="#FFE07D"/>
+    <text x="325" y="84" text-anchor="middle" font-size="22" font-weight="900" fill="#4A3B32" stroke="none">¥</text>
+    <circle cx="515" cy="64" r="18" fill="#FFD8CC"/>
+    <text x="515" y="71" text-anchor="middle" font-size="18" font-weight="900" fill="#4A3B32" stroke="none">¥</text>
+    <circle cx="675" cy="96" r="20" fill="#CCEAD6"/>
+    <text x="675" y="103" text-anchor="middle" font-size="19" font-weight="900" fill="#4A3B32" stroke="none">★</text>
+  </g>
+
+  <!-- 温馨地毯 -->
+  <ellipse cx="420" cy="378" rx="300" ry="44" fill="#FFFDF9" stroke="#4A3B32" stroke-width="3"/>
+  <ellipse cx="420" cy="378" rx="255" ry="30" fill="#FFEED6" stroke="#D9C3A3" stroke-width="2" stroke-dasharray="8 6"/>
+
+  <!-- 左侧绿植盆栽 -->
+  <g transform="translate(88, 228)">
+    <path d="M22 68 Q4 20 34 10 Q48 38 38 68" fill="#95D5B2" stroke="#4A3B32" stroke-width="3"/>
+    <path d="M40 68 Q70 24 58 2 Q34 20 36 68" fill="#74C69D" stroke="#4A3B32" stroke-width="3"/>
+    <path d="M48 68 Q84 44 74 22 Q54 34 44 68" fill="#B7E4C7" stroke="#4A3B32" stroke-width="3"/>
+    <path d="M16 68 L68 68 L60 118 L24 118 Z" fill="#F4A261" stroke="#4A3B32" stroke-width="3" stroke-linejoin="round"/>
+    <rect x="12" y="60" width="60" height="12" rx="6" fill="#E76F51" stroke="#4A3B32" stroke-width="3"/>
+  </g>
+
+  <!-- 奶油色大沙发 -->
+  <g transform="translate(215, 165)">
+    <rect x="20" y="18" width="350" height="135" rx="34" fill="#FFE8A3" stroke="#4A3B32" stroke-width="3.5"/>
+    <rect x="0" y="66" width="44" height="104" rx="20" fill="#FFD97D" stroke="#4A3B32" stroke-width="3.5"/>
+    <rect x="346" y="66" width="44" height="104" rx="20" fill="#FFD97D" stroke="#4A3B32" stroke-width="3.5"/>
+    <rect x="34" y="102" width="322" height="68" rx="22" fill="#FFFDF9" stroke="#4A3B32" stroke-width="3.5"/>
+    <!-- 沙发靠垫 -->
+    <rect x="52" y="52" width="64" height="54" rx="16" fill="#FFD8CC" stroke="#4A3B32" stroke-width="3" transform="rotate(-7 84 79)"/>
+    <rect x="274" y="52" width="64" height="54" rx="16" fill="#CCEAD6" stroke="#4A3B32" stroke-width="3" transform="rotate(8 306 79)"/>
+
+    <!-- 沙发上惬意躺平的胖橘猫 -->
+    <g transform="translate(132, 46)">
+      <ellipse cx="64" cy="48" rx="52" ry="34" fill="#FFB86F" stroke="#4A3B32" stroke-width="3.2"/>
+      <circle cx="30" cy="36" r="24" fill="#FFB86F" stroke="#4A3B32" stroke-width="3.2"/>
+      <path d="M13 20 L8 4 L25 14" fill="#FFB86F" stroke="#4A3B32" stroke-width="3" stroke-linejoin="round"/>
+      <path d="M40 16 L48 2 L50 22" fill="#FFB86F" stroke="#4A3B32" stroke-width="3" stroke-linejoin="round"/>
+      <!-- 墨镜 -->
+      <rect x="13" y="30" width="15" height="9" rx="4" fill="#4A3B32"/>
+      <rect x="32" y="30" width="15" height="9" rx="4" fill="#4A3B32"/>
+      <line x1="28" y1="34" x2="32" y2="34" stroke="#4A3B32" stroke-width="2.5"/>
+      <path d="M25 45 Q30 49 35 45" fill="none" stroke="#4A3B32" stroke-width="2.5" stroke-linecap="round"/>
+      <!-- 翘起的尾巴 -->
+      <path d="M112 48 Q138 30 130 14" fill="none" stroke="#4A3B32" stroke-width="8" stroke-linecap="round"/>
+      <path d="M112 48 Q138 30 130 14" fill="none" stroke="#FFB86F" stroke-width="4" stroke-linecap="round"/>
+    </g>
+  </g>
+
+  <!-- 前景圆润小茶几 -->
+  <g transform="translate(275, 294)">
+    <rect x="28" y="42" width="14" height="44" rx="6" fill="#C99A6B" stroke="#4A3B32" stroke-width="3"/>
+    <rect x="218" y="42" width="14" height="44" rx="6" fill="#C99A6B" stroke="#4A3B32" stroke-width="3"/>
+    <rect x="0" y="26" width="260" height="24" rx="12" fill="#E5BE92" stroke="#4A3B32" stroke-width="3.2"/>
+
+    <!-- 小猪存钱罐 -->
+    <g transform="translate(36, -34)">
+      <ellipse cx="42" cy="36" rx="34" ry="26" fill="#FFC2D1" stroke="#4A3B32" stroke-width="3"/>
+      <ellipse cx="14" cy="36" rx="10" ry="8" fill="#FF9EB5" stroke="#4A3B32" stroke-width="2.5"/>
+      <circle cx="11" cy="36" r="1.8" fill="#4A3B32"/>
+      <circle cx="17" cy="36" r="1.8" fill="#4A3B32"/>
+      <circle cx="28" cy="28" r="3" fill="#4A3B32"/>
+      <path d="M36 14 L48 14" stroke="#4A3B32" stroke-width="3.5" stroke-linecap="round"/>
+      <path d="M24 16 L20 4 L34 11" fill="#FFC2D1" stroke="#4A3B32" stroke-width="2.8" stroke-linejoin="round"/>
+    </g>
+
+    <!-- 迷你小房子模型 -->
+    <g transform="translate(152, -46)">
+      <rect x="12" y="34" width="60" height="42" rx="6" fill="#FFFDF9" stroke="#4A3B32" stroke-width="3"/>
+      <path d="M4 38 L42 6 L80 38 Z" fill="#E76F51" stroke="#4A3B32" stroke-width="3" stroke-linejoin="round"/>
+      <rect x="33" y="50" width="18" height="26" rx="4" fill="#FFE07D" stroke="#4A3B32" stroke-width="2.5"/>
+      <rect x="19" y="46" width="10" height="10" rx="2" fill="#D4ECFA" stroke="#4A3B32" stroke-width="2"/>
+      <rect x="55" y="46" width="10" height="10" rx="2" fill="#D4ECFA" stroke="#4A3B32" stroke-width="2"/>
+    </g>
+  </g>
+
+  <!-- 右侧落地台灯 -->
+  <g transform="translate(655, 165)">
+    <line x1="36" y1="54" x2="36" y2="178" stroke="#4A3B32" stroke-width="4"/>
+    <ellipse cx="36" cy="180" rx="28" ry="8" fill="#E5BE92" stroke="#4A3B32" stroke-width="3"/>
+    <path d="M12 58 L60 58 L50 14 L22 14 Z" fill="#FFE8A3" stroke="#4A3B32" stroke-width="3" stroke-linejoin="round"/>
+  </g>
+</svg>
