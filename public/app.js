@@ -19,12 +19,25 @@ const SCENARIOS = {
 };
 
 let appState = null;
+let realityState = null; // 处于推演副本时，保存现实账本用于同图对比
+let plans = []; // [{ id, plan_label, is_reality }]
+let activePlanId = null;
+let localPlansStore = null; // 未登录演示模式下的内存多方案池
 let currentUser = null; // { id, username, household_id, household_name, ai_token_preview }
 let readOnlyShare = null;
 let projectionYears = 25;
 let activeScenario = "base";
 let lastBaseProj = null;
 let pendingWizardData = null;
+
+function isOnReality() {
+  if (!appState?.household) return true;
+  return appState.household.is_reality !== false;
+}
+
+function planQuery(prefix = "?") {
+  return activePlanId && !isOnReality() ? `${prefix}plan_id=${encodeURIComponent(activePlanId)}` : "";
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -106,11 +119,17 @@ async function loadInitialData() {
     }
   }
 
-  const res = await apiFetch("/api/state");
+  const res = await apiFetch(`/api/state${activePlanId ? `?plan_id=${encodeURIComponent(activePlanId)}` : ""}`);
   appState = res.data;
+  realityState = res.realityState || null;
+  plans = res.plans || [{ id: appState.household.id, plan_label: "现实账本", is_reality: true }];
+  activePlanId = res.activePlanId || appState.household.id;
   currentUser = res.loggedIn ? res.user : null;
   if (!res.loggedIn && getSession()) {
     localStorage.removeItem(LS_SESSION);
+  }
+  if (!currentUser && !localPlansStore) {
+    localPlansStore = { [appState.household.id]: structuredClone(appState) };
   }
   updateAuthUi();
   renderAll();
@@ -157,19 +176,28 @@ function updateAuthUi() {
 
 function renderAll() {
   if (!appState) return;
+  renderPlanBar();
   const baseProj = runHouseholdProjection(appState, { years: projectionYears });
-  const compareProj =
-    activeScenario === "base"
-      ? null
-      : runHouseholdProjection(appState, { years: projectionYears, ...SCENARIOS[activeScenario].params });
+  let compareProj = null;
+  let compareLabel = "";
+
+  if (activeScenario !== "base") {
+    compareProj = runHouseholdProjection(appState, { years: projectionYears, ...SCENARIOS[activeScenario].params });
+    compareLabel = SCENARIOS[activeScenario].label;
+  } else if (!isOnReality() && realityState) {
+    // 切换到「推演 N」且未选压力测试时，自动把「现实账本」画为虚线基准对比！
+    compareProj = runHouseholdProjection(realityState, { years: projectionYears });
+    compareLabel = "🏠 现实账本（基准）";
+  }
 
   lastBaseProj = baseProj;
   const s = baseProj.summary;
 
+  const planTag = isOnReality() ? "现实账本" : appState.household.plan_label || "推演方案";
   $("householdMeta").textContent = currentUser
-    ? `${s.householdName} · 已登录 ${currentUser.username}（修改自动云端保存）`
-    : `${s.householdName}（演示数据 · 登录后永久云端保存）`;
-  $("illusSticker").textContent = `🏡 ${s.householdName}`;
+    ? `${s.householdName} · ${planTag}（已登录 ${currentUser.username}）`
+    : `${s.householdName} · ${planTag}（演示模式 · 登录后云端保存）`;
+  $("illusSticker").textContent = `${isOnReality() ? "🏡" : "🔮"} ${s.householdName} · ${planTag}`;
   $("rankBadge").textContent = `${s.rank.badge} ${s.rank.title}`;
   $("agePill").textContent = `${s.currentAge} 岁 → ${s.retireAge} 岁退休${readOnlyShare ? "" : " ✏️"}`;
   $("lieFlatText").textContent = s.lieFlat.text;
@@ -187,14 +215,20 @@ function renderAll() {
   const diffEl = $("scenarioDiff");
   if (compareProj) {
     const cs = compareProj.summary;
-    const netDiff = cs.endNetWorth - s.endNetWorth;
+    const isRealityCompare = activeScenario === "base" && !isOnReality();
+    const netDiff = isRealityCompare ? s.endNetWorth - cs.endNetWorth : cs.endNetWorth - s.endNetWorth;
     diffEl.classList.remove("hidden");
-    diffEl.innerHTML = `🧪 <strong>${SCENARIOS[activeScenario].label}</strong>：${projectionYears}年后净资产 <strong>${fmtMoney(cs.endNetWorth)}</strong>（${netDiff >= 0 ? "+" : ""}${fmtMoney(netDiff)}），自由躺平：<strong>${cs.fireYear ? `${cs.fireYear} 年` : `>${projectionYears} 年`}</strong>`;
+    diffEl.innerHTML = isRealityCompare
+      ? `🔮 <strong>${escapeHtml(planTag)}</strong> 对比 <strong>🏠 现实账本</strong>：${projectionYears}年后净资产 <strong>${netDiff >= 0 ? "+" : ""}${fmtMoney(netDiff)}</strong>（现实 ${fmtMoney(cs.endNetWorth)} → 本推演 ${fmtMoney(s.endNetWorth)}）`
+      : `🧪 <strong>${compareLabel}</strong>：${projectionYears}年后净资产 <strong>${fmtMoney(cs.endNetWorth)}</strong>（${netDiff >= 0 ? "+" : ""}${fmtMoney(netDiff)}），自由躺平：<strong>${cs.fireYear ? `${cs.fireYear} 年` : `>${projectionYears} 年`}</strong>`;
     $("legendCompare").classList.remove("hidden");
+    $("legendCompare").innerHTML = `<i class="dot dot-compare"></i> ${isRealityCompare ? "现实账本净资产（虚线）" : "假设方案（虚线）"}`;
   } else {
     diffEl.classList.add("hidden");
     $("legendCompare").classList.add("hidden");
   }
+
+  $("btnAccrue").classList.toggle("hidden", !isOnReality() || Boolean(readOnlyShare));
 
   renderChart(baseProj, compareProj);
   renderMilestones(baseProj);
@@ -202,6 +236,180 @@ function renderAll() {
   renderLiabilities();
   renderCashflows();
   renderAiTab();
+}
+
+function renderPlanBar() {
+  if (readOnlyShare) return;
+  const tabsEl = $("planTabs");
+  const toolsEl = $("planTools");
+  tabsEl.innerHTML =
+    plans
+      .map((p) => {
+        const active = p.id === activePlanId;
+        return `<button class="plan-pill ${active ? "active" : ""} ${p.is_reality ? "reality" : "sim"}" data-switch-plan="${p.id}">
+          ${p.is_reality ? "🏠" : "🔮"} ${escapeHtml(p.plan_label)}
+        </button>`;
+      })
+      .join("") + `<button class="plan-pill add-plan" id="btnNewPlan">+ 从现实新建推演</button>`;
+
+  tabsEl.querySelectorAll("[data-switch-plan]").forEach((btn) => {
+    btn.onclick = () => switchPlan(btn.dataset.switchPlan);
+  });
+  $("btnNewPlan").onclick = createNewPlanFromReality;
+
+  if (isOnReality()) {
+    toolsEl.innerHTML = `<span>🤖 MCP / 豆包 / Gemini 仅读写此现实账本</span>`;
+  } else {
+    toolsEl.innerHTML = `
+      <button class="btn btn-xs btn-cream" id="btnRenamePlan">✏️ 改名</button>
+      <button class="btn btn-xs btn-sky" id="btnSyncPlan" title="丢弃本推演修改，重新复制最新现实账本">🔄 从现实重置</button>
+      <button class="btn btn-xs btn-peach" id="btnDelPlan">🗑 删除</button>
+    `;
+    $("btnRenamePlan").onclick = renameActivePlan;
+    $("btnSyncPlan").onclick = syncActivePlanFromReality;
+    $("btnDelPlan").onclick = deleteActivePlan;
+  }
+}
+
+async function switchPlan(planId) {
+  if (planId === activePlanId) return;
+  activeScenario = "base";
+  $("scenarioBar").querySelectorAll(".chip").forEach((b) => b.classList.toggle("active", b.dataset.sc === "base"));
+
+  if (currentUser) {
+    try {
+      const res = await apiFetch(`/api/state?plan_id=${encodeURIComponent(planId)}`);
+      appState = res.data;
+      realityState = res.realityState || null;
+      plans = res.plans || plans;
+      activePlanId = res.activePlanId;
+      renderAll();
+    } catch (err) {
+      showToast(`❌ 切换失败：${err.message}`);
+    }
+  } else {
+    localPlansStore[activePlanId] = structuredClone(appState);
+    activePlanId = planId;
+    appState = structuredClone(localPlansStore[planId]);
+    const realPlan = plans.find((p) => p.is_reality);
+    realityState = planId === realPlan.id ? null : structuredClone(localPlansStore[realPlan.id]);
+    renderAll();
+  }
+}
+
+async function createNewPlanFromReality() {
+  const simCount = plans.filter((p) => !p.is_reality).length;
+  const label = prompt("给新推演起个名字（留空默认「推演 " + (simCount + 1) + "」）：", `推演 ${simCount + 1}`);
+  if (label === null) return;
+  const finalLabel = label.trim() || `推演 ${simCount + 1}`;
+
+  if (currentUser) {
+    try {
+      const res = await apiFetch("/api/plans", { method: "POST", body: JSON.stringify({ plan_label: finalLabel }) });
+      const newId = res.data.id;
+      const fresh = await apiFetch(`/api/state?plan_id=${encodeURIComponent(newId)}`);
+      appState = fresh.data;
+      realityState = fresh.realityState || null;
+      plans = fresh.plans;
+      activePlanId = fresh.activePlanId;
+      renderAll();
+      showToast(`🔮 已从现实账本复制生成「${finalLabel}」`);
+    } catch (err) {
+      showToast(`❌ ${err.message}`);
+    }
+  } else {
+    localPlansStore[activePlanId] = structuredClone(appState);
+    const realPlan = plans.find((p) => p.is_reality);
+    const cloned = structuredClone(localPlansStore[realPlan.id]);
+    const newId = `local_plan_${Date.now()}`;
+    cloned.household.id = newId;
+    cloned.household.is_reality = false;
+    cloned.household.plan_label = finalLabel;
+    localPlansStore[newId] = cloned;
+    plans.push({ id: newId, plan_label: finalLabel, is_reality: false });
+    activePlanId = newId;
+    appState = structuredClone(cloned);
+    realityState = structuredClone(localPlansStore[realPlan.id]);
+    renderAll();
+    showToast(`🔮 已在演示模式复制出「${finalLabel}」（登录可云端保存）`);
+  }
+}
+
+async function renameActivePlan() {
+  const cur = appState.household.plan_label || "推演方案";
+  const next = prompt("输入新的推演方案名称：", cur);
+  if (!next || !next.trim()) return;
+  if (currentUser) {
+    try {
+      await apiFetch(`/api/plans/${encodeURIComponent(activePlanId)}`, { method: "PATCH", body: JSON.stringify({ plan_label: next.trim() }) });
+      appState.household.plan_label = next.trim();
+      const p = plans.find((x) => x.id === activePlanId);
+      if (p) p.plan_label = next.trim();
+      renderAll();
+      showToast("✅ 已重命名");
+    } catch (err) {
+      showToast(`❌ ${err.message}`);
+    }
+  } else {
+    appState.household.plan_label = next.trim();
+    const p = plans.find((x) => x.id === activePlanId);
+    if (p) p.plan_label = next.trim();
+    localPlansStore[activePlanId] = structuredClone(appState);
+    renderAll();
+  }
+}
+
+async function syncActivePlanFromReality() {
+  if (!confirm("确定用最新的「现实账本」覆盖当前推演方案的数据吗？")) return;
+  if (currentUser) {
+    try {
+      await apiFetch(`/api/plans/${encodeURIComponent(activePlanId)}/sync`, { method: "POST" });
+      const fresh = await apiFetch(`/api/state?plan_id=${encodeURIComponent(activePlanId)}`);
+      appState = fresh.data;
+      realityState = fresh.realityState || null;
+      renderAll();
+      showToast("🔄 已重新从现实账本同步最新值");
+    } catch (err) {
+      showToast(`❌ ${err.message}`);
+    }
+  } else {
+    const realPlan = plans.find((p) => p.is_reality);
+    const label = appState.household.plan_label;
+    appState = structuredClone(localPlansStore[realPlan.id]);
+    appState.household.id = activePlanId;
+    appState.household.is_reality = false;
+    appState.household.plan_label = label;
+    localPlansStore[activePlanId] = structuredClone(appState);
+    renderAll();
+    showToast("🔄 已重置为现实账本数据");
+  }
+}
+
+async function deleteActivePlan() {
+  if (!confirm(`确定删除推演方案「${appState.household.plan_label}」吗？`)) return;
+  const realPlan = plans.find((p) => p.is_reality);
+  if (currentUser) {
+    try {
+      await apiFetch(`/api/plans/${encodeURIComponent(activePlanId)}`, { method: "DELETE" });
+      activePlanId = realPlan.id;
+      const fresh = await apiFetch(`/api/state?plan_id=${encodeURIComponent(activePlanId)}`);
+      appState = fresh.data;
+      realityState = null;
+      plans = fresh.plans;
+      renderAll();
+      showToast("🗑 已删除推演方案，返回现实账本");
+    } catch (err) {
+      showToast(`❌ ${err.message}`);
+    }
+  } else {
+    delete localPlansStore[activePlanId];
+    plans = plans.filter((p) => p.id !== activePlanId);
+    activePlanId = realPlan.id;
+    appState = structuredClone(localPlansStore[realPlan.id]);
+    realityState = null;
+    renderAll();
+    showToast("🗑 已删除推演方案");
+  }
 }
 
 function renderChart(baseProj, compareProj) {
@@ -587,12 +795,13 @@ async function quickPatch(kind, id, patch) {
 
   if (currentUser) {
     try {
-      await apiFetch(`/api/${kind}/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) });
+      await apiFetch(`/api/${kind}/${encodeURIComponent(id)}${planQuery()}`, { method: "PATCH", body: JSON.stringify({ ...patch, plan_id: activePlanId }) });
       showToast("✅ 已实时保存");
     } catch (err) {
       showToast(`❌ 保存失败：${err.message}`);
     }
   } else {
+    if (localPlansStore) localPlansStore[activePlanId] = structuredClone(appState);
     showToast("✨ 已即时更新（登录账号即可永久保存）");
   }
 }
@@ -816,8 +1025,13 @@ function openAuthModal(defaultTab = "login", quickSetup = null) {
         if (!res.ok || json.code !== 0) throw new Error(json.error || "操作失败");
         localStorage.setItem(LS_SESSION, json.data.session_token);
         currentUser = json.data.user;
+        activePlanId = null;
+        localPlansStore = null;
         const fresh = await apiFetch("/api/state");
         appState = fresh.data;
+        realityState = fresh.realityState || null;
+        plans = fresh.plans || [];
+        activePlanId = fresh.activePlanId;
         updateAuthUi();
         renderAll();
         closeModal();
@@ -855,7 +1069,9 @@ function openHouseholdModal() {
     const updated = { ...hh, name: fd.get("name").trim(), current_age: Number(fd.get("current_age")), retire_age: Number(fd.get("retire_age")) };
     appState.household = updated;
     if (currentUser) {
-      try { await apiFetch("/api/household", { method: "PUT", body: JSON.stringify(updated) }); } catch (err) { showToast(`❌ ${err.message}`); return; }
+      try { await apiFetch(`/api/household${planQuery()}`, { method: "PUT", body: JSON.stringify({ ...updated, plan_id: activePlanId }) }); } catch (err) { showToast(`❌ ${err.message}`); return; }
+    } else if (localPlansStore) {
+      localPlansStore[activePlanId] = structuredClone(appState);
     }
     closeModal();
     renderAll();
@@ -964,9 +1180,10 @@ function openCfModal(item = null) {
 async function saveItem(kind, payload) {
   if (currentUser) {
     try {
-      await apiFetch(`/api/${kind}`, { method: "POST", body: JSON.stringify(payload) });
-      const fresh = await apiFetch("/api/state");
+      await apiFetch(`/api/${kind}${planQuery()}`, { method: "POST", body: JSON.stringify({ ...payload, plan_id: activePlanId }) });
+      const fresh = await apiFetch(`/api/state${planQuery()}`);
       appState = fresh.data;
+      realityState = fresh.realityState || null;
       closeModal();
       renderAll();
       showToast("✅ 已保存到云端");
@@ -981,6 +1198,7 @@ async function saveItem(kind, payload) {
     } else {
       arr.push({ ...payload, id: `local_${Date.now()}`, auto_accrue: payload.auto_accrue === false ? 0 : 1, is_liquid: payload.is_liquid === false ? 0 : 1, is_flexible: payload.is_flexible ? 1 : 0 });
     }
+    if (localPlansStore) localPlansStore[activePlanId] = structuredClone(appState);
     closeModal();
     renderAll();
     showToast("✨ 已更新（登录账号可永久云端保存）");
@@ -991,8 +1209,10 @@ async function deleteItem(kind, id) {
   if (!confirm("确定删除这一项吗？")) return;
   if (currentUser) {
     try {
-      await apiFetch(`/api/${kind}/${encodeURIComponent(id)}`, { method: "DELETE" });
-      appState = (await apiFetch("/api/state")).data;
+      await apiFetch(`/api/${kind}/${encodeURIComponent(id)}${planQuery()}`, { method: "DELETE" });
+      const fresh = await apiFetch(`/api/state${planQuery()}`);
+      appState = fresh.data;
+      realityState = fresh.realityState || null;
       renderAll();
       showToast("🗑 已删除");
     } catch (err) {
@@ -1000,6 +1220,7 @@ async function deleteItem(kind, id) {
     }
   } else {
     appState[kind] = appState[kind].filter((x) => x.id !== id);
+    if (localPlansStore) localPlansStore[activePlanId] = structuredClone(appState);
     renderAll();
   }
 }
@@ -1125,9 +1346,13 @@ async function openSharePosterModal() {
   let shareUrl = readOnlyShare ? location.href : "";
   if (!readOnlyShare && currentUser) {
     try {
-      const res = await apiFetch("/api/share", {
+      const res = await apiFetch(`/api/share${planQuery()}`, {
         method: "POST",
-        body: JSON.stringify({ title: `${appState.household.name} · 资产推演战报`, scenario: { years: projectionYears } }),
+        body: JSON.stringify({
+          plan_id: activePlanId,
+          title: `${appState.household.name} · ${isOnReality() ? "现实账本" : appState.household.plan_label}`,
+          scenario: { years: projectionYears },
+        }),
       });
       shareUrl = res.data.share_url;
     } catch {}

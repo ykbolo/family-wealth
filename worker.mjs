@@ -235,6 +235,108 @@ async function seedNewHousehold(db, householdId, householdName, quick = null) {
   }
 }
 
+async function listFamilyPlans(db, realityHid) {
+  const res = await db
+    .prepare(
+      `SELECT id, name, plan_label, is_reality, updated_at, created_at
+       FROM households
+       WHERE id = ? OR parent_household_id = ?
+       ORDER BY is_reality DESC, created_at ASC`
+    )
+    .bind(realityHid, realityHid)
+    .all();
+  return (res.results || []).map((r) => ({
+    id: r.id,
+    plan_label: r.is_reality ? "现实账本" : r.plan_label || "推演方案",
+    is_reality: Number(r.is_reality) === 1,
+    updated_at: r.updated_at,
+  }));
+}
+
+async function resolveTargetPlanId(db, realityHid, requestedPlanId) {
+  if (!requestedPlanId || requestedPlanId === realityHid) return realityHid;
+  const plan = await db
+    .prepare("SELECT id FROM households WHERE id = ? AND parent_household_id = ? AND is_reality = 0")
+    .bind(requestedPlanId, realityHid)
+    .first();
+  if (!plan) throw new Error("无权访问该推演方案或方案不存在");
+  return plan.id;
+}
+
+async function copyRowsFromReality(db, realityHid, targetPlanId) {
+  const now = new Date().toISOString();
+  const state = await loadHouseholdState(db, realityHid);
+  if (!state) throw new Error("现实账本不存在");
+
+  for (const a of state.assets) {
+    await db
+      .prepare(
+        `INSERT INTO assets (id, household_id, name, category, balance, annual_return_rate, monthly_delta, auto_accrue, is_liquid, note, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(randomId("a"), targetPlanId, a.name, a.category, a.balance, a.annual_return_rate, a.monthly_delta, a.auto_accrue, a.is_liquid, a.note || "", now)
+      .run();
+  }
+  for (const l of state.liabilities) {
+    await db
+      .prepare(
+        `INSERT INTO liabilities (id, household_id, name, category, balance, annual_rate, remaining_months, repayment_method, auto_accrue, note, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(randomId("l"), targetPlanId, l.name, l.category, l.balance, l.annual_rate, l.remaining_months, l.repayment_method, l.auto_accrue, l.note || "", now)
+      .run();
+  }
+  for (const c of state.cashflows) {
+    await db
+      .prepare(
+        `INSERT INTO cashflows (id, household_id, name, direction, category, amount, frequency, start_year, end_year, trigger_ym, growth_rate, is_flexible, note, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(randomId("c"), targetPlanId, c.name, c.direction, c.category, c.amount, c.frequency, c.start_year, c.end_year, c.trigger_ym, c.growth_rate, c.is_flexible, c.note || "", now)
+      .run();
+  }
+}
+
+async function cloneRealityToPlan(db, realityHid, customLabel = "") {
+  const reality = await db.prepare("SELECT * FROM households WHERE id = ?").bind(realityHid).first();
+  if (!reality) throw new Error("现实账本不存在");
+  const existing = await listFamilyPlans(db, realityHid);
+  const simCount = existing.filter((p) => !p.is_reality).length;
+  if (simCount >= 10) throw new Error("最多支持创建 10 个自定义推演方案");
+
+  const planId = randomId("plan");
+  const label = String(customLabel || "").trim() || `推演 ${simCount + 1}`;
+  const now = new Date().toISOString();
+
+  await db
+    .prepare(
+      `INSERT INTO households (id, name, pin_hash, current_age, retire_age, target_age, inflation_rate, city_tier, last_accrued_at, created_at, updated_at, is_reality, parent_household_id, plan_label)
+       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+    )
+    .bind(planId, reality.name, reality.current_age, reality.retire_age, reality.target_age, reality.inflation_rate, reality.city_tier, now, now, now, realityHid, label)
+    .run();
+
+  await copyRowsFromReality(db, realityHid, planId);
+  return { id: planId, plan_label: label, is_reality: false };
+}
+
+async function syncPlanFromReality(db, realityHid, planId) {
+  const verifiedId = await resolveTargetPlanId(db, realityHid, planId);
+  if (verifiedId === realityHid) throw new Error("现实账本无需同步自身");
+  const reality = await db.prepare("SELECT * FROM households WHERE id = ?").bind(realityHid).first();
+  const now = new Date().toISOString();
+
+  await db.prepare("DELETE FROM assets WHERE household_id = ?").bind(verifiedId).run();
+  await db.prepare("DELETE FROM liabilities WHERE household_id = ?").bind(verifiedId).run();
+  await db.prepare("DELETE FROM cashflows WHERE household_id = ?").bind(verifiedId).run();
+  await db
+    .prepare("UPDATE households SET name=?, current_age=?, retire_age=?, target_age=?, inflation_rate=?, city_tier=?, updated_at=? WHERE id=?")
+    .bind(reality.name, reality.current_age, reality.retire_age, reality.target_age, reality.inflation_rate, reality.city_tier, now, verifiedId)
+    .run();
+  await copyRowsFromReality(db, realityHid, verifiedId);
+  return { synced: true, id: verifiedId };
+}
+
 async function loadHouseholdState(db, householdId = DEFAULT_HH) {
   const hh = await db.prepare("SELECT * FROM households WHERE id = ?").bind(householdId).first();
   if (!hh) return null;
@@ -255,6 +357,8 @@ async function loadHouseholdState(db, householdId = DEFAULT_HH) {
       city_tier: hh.city_tier,
       last_accrued_at: hh.last_accrued_at,
       updated_at: hh.updated_at,
+      is_reality: Number(hh.is_reality ?? 1) === 1,
+      plan_label: Number(hh.is_reality ?? 1) === 1 ? "现实账本" : hh.plan_label || "推演方案",
     },
     assets: assetsRes.results || [],
     liabilities: liabRes.results || [],
@@ -648,7 +752,12 @@ const MCP_TOOLS = [
   },
 ];
 
-async function executeAiAction(toolName, args, env, origin, householdId) {
+async function executeAiAction(toolName, args, env, origin, realityHouseholdId) {
+  // 严格安全守卫：MCP 与 AI REST 接口仅允许读写「现实账本」，不允许修改任何推演副本
+  if (args && args.plan_id && args.plan_id !== realityHouseholdId) {
+    throw new Error("MCP 与 AI 接口仅支持读写「现实账本」，推演方案请在网页端自由维护");
+  }
+  const householdId = realityHouseholdId;
   switch (toolName) {
     case "get_wealth_overview": {
       const state = await loadHouseholdState(env.DB, householdId);
@@ -921,27 +1030,88 @@ export default {
       return json({ code: 0, data: { token: row.token, title: row.title, created_at: row.created_at, expires_at: row.expires_at, snapshot: JSON.parse(row.snapshot_json) } }, 200, request);
     }
 
-    /* -------- Web 业务状态与读写 API -------- */
+    /* -------- Web 业务状态与读写 API（支持现实账本 + 推演 1/2/3） -------- */
     if (pathname === "/api/state" && request.method === "GET") {
       const auth = await resolveAuth(request, env);
-      const hid = auth.ok ? auth.householdId : DEFAULT_HH;
-      const state = await loadHouseholdState(env.DB, hid);
+      const realityHid = auth.ok ? auth.householdId : DEFAULT_HH;
+      const requestedPlanId = url.searchParams.get("plan_id");
+      let activeHid = realityHid;
+      if (auth.ok && requestedPlanId && requestedPlanId !== realityHid) {
+        try {
+          activeHid = await resolveTargetPlanId(env.DB, realityHid, requestedPlanId);
+        } catch {
+          activeHid = realityHid;
+        }
+      }
+      const [state, plans] = await Promise.all([
+        loadHouseholdState(env.DB, activeHid),
+        listFamilyPlans(env.DB, realityHid),
+      ]);
       if (!state) return json({ code: 404, error: "未找到家庭档案" }, 404, request);
+      const realityState = activeHid !== realityHid ? await loadHouseholdState(env.DB, realityHid) : null;
       let userMeta = null;
       if (auth.ok && auth.mode === "session") {
         const u = await env.DB.prepare("SELECT id, username, household_id, ai_token_preview FROM users WHERE id = ?").bind(auth.userId).first();
-        if (u) userMeta = { ...u, household_name: state.household.name };
+        if (u) userMeta = { ...u, household_name: (realityState || state).household.name };
       }
-      return json({ code: 0, loggedIn: auth.ok, user: userMeta, data: state }, 200, request);
+      return json(
+        {
+          code: 0,
+          loggedIn: auth.ok,
+          user: userMeta,
+          plans,
+          activePlanId: activeHid,
+          realityState,
+          data: state,
+        },
+        200,
+        request
+      );
     }
 
     if (pathname.startsWith("/api/")) {
       const auth = await resolveAuth(request, env);
       if (!auth.ok) return json({ code: 401, error: auth.reason }, 401, request);
-      const hid = auth.householdId;
+      const realityHid = auth.householdId;
 
       try {
         const body = request.method === "DELETE" ? {} : await request.json().catch(() => ({}));
+
+        /* --- 推演方案管理（由现实账本深拷贝而来） --- */
+        if (pathname === "/api/plans" && request.method === "GET") {
+          return json({ code: 0, data: await listFamilyPlans(env.DB, realityHid) }, 200, request);
+        }
+        if (pathname === "/api/plans" && request.method === "POST") {
+          const created = await cloneRealityToPlan(env.DB, realityHid, body.plan_label);
+          return json({ code: 0, data: created }, 201, request);
+        }
+        if (pathname.startsWith("/api/plans/") && pathname.endsWith("/sync") && request.method === "POST") {
+          const planId = pathname.slice("/api/plans/".length, -"/sync".length);
+          const res = await syncPlanFromReality(env.DB, realityHid, planId);
+          return json({ code: 0, data: res }, 200, request);
+        }
+        if (pathname.startsWith("/api/plans/") && request.method === "PATCH") {
+          const planId = pathname.slice("/api/plans/".length);
+          const verifiedId = await resolveTargetPlanId(env.DB, realityHid, planId);
+          if (verifiedId === realityHid) return json({ code: 400, error: "现实账本不可重命名" }, 400, request);
+          const label = String(body.plan_label || "").trim();
+          if (!label) return json({ code: 400, error: "方案名称不能为空" }, 400, request);
+          await env.DB.prepare("UPDATE households SET plan_label = ?, updated_at = ? WHERE id = ?").bind(label, new Date().toISOString(), verifiedId).run();
+          return json({ code: 0, data: { id: verifiedId, plan_label: label } }, 200, request);
+        }
+        if (pathname.startsWith("/api/plans/") && request.method === "DELETE") {
+          const planId = pathname.slice("/api/plans/".length);
+          const verifiedId = await resolveTargetPlanId(env.DB, realityHid, planId);
+          if (verifiedId === realityHid) return json({ code: 400, error: "现实账本不可删除" }, 400, request);
+          await env.DB.prepare("DELETE FROM assets WHERE household_id = ?").bind(verifiedId).run();
+          await env.DB.prepare("DELETE FROM liabilities WHERE household_id = ?").bind(verifiedId).run();
+          await env.DB.prepare("DELETE FROM cashflows WHERE household_id = ?").bind(verifiedId).run();
+          await env.DB.prepare("DELETE FROM households WHERE id = ?").bind(verifiedId).run();
+          return json({ code: 0, deleted: verifiedId }, 200, request);
+        }
+
+        const requestedPlan = url.searchParams.get("plan_id") || body.plan_id || realityHid;
+        const hid = await resolveTargetPlanId(env.DB, realityHid, requestedPlan);
 
         if (pathname === "/api/household" && request.method === "PUT") {
           const nowIso = new Date().toISOString();
@@ -953,14 +1123,14 @@ export default {
           return json({ code: 0, data: await loadHouseholdState(env.DB, hid) }, 200, request);
         }
 
-        // 一键重新应用新手 3 步快速向导
+        // 一键重新应用新手 3 步快速向导（仅作用于现实账本）
         if (pathname === "/api/onboarding/apply" && request.method === "POST") {
-          await env.DB.prepare("DELETE FROM assets WHERE household_id = ?").bind(hid).run();
-          await env.DB.prepare("DELETE FROM liabilities WHERE household_id = ?").bind(hid).run();
-          await env.DB.prepare("DELETE FROM cashflows WHERE household_id = ?").bind(hid).run();
-          await env.DB.prepare("DELETE FROM households WHERE id = ?").bind(hid).run();
-          await seedNewHousehold(env.DB, hid, body.household_name || "我的小家", body);
-          return json({ code: 0, data: await loadHouseholdState(env.DB, hid) }, 200, request);
+          await env.DB.prepare("DELETE FROM assets WHERE household_id = ?").bind(realityHid).run();
+          await env.DB.prepare("DELETE FROM liabilities WHERE household_id = ?").bind(realityHid).run();
+          await env.DB.prepare("DELETE FROM cashflows WHERE household_id = ?").bind(realityHid).run();
+          await env.DB.prepare("DELETE FROM households WHERE id = ?").bind(realityHid).run();
+          await seedNewHousehold(env.DB, realityHid, body.household_name || "我的小家", body);
+          return json({ code: 0, data: await loadHouseholdState(env.DB, realityHid) }, 200, request);
         }
 
         if (pathname === "/api/assets" && request.method === "POST") {
@@ -1003,7 +1173,8 @@ export default {
         }
 
         if (pathname === "/api/accrue" && request.method === "POST") {
-          return json({ code: 0, data: await applyAutoAccrue(env.DB, hid, body.months ?? null, "ui") }, 200, request);
+          // 自动演进仅作用于现实账本
+          return json({ code: 0, data: await applyAutoAccrue(env.DB, realityHid, body.months ?? null, "ui") }, 200, request);
         }
 
         if (pathname === "/api/share" && request.method === "POST") {
