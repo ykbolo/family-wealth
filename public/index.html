@@ -3,17 +3,17 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>小家躺多久 · 中国家庭资产推演日记</title>
-    <meta name="description" content="治愈手绘风中国家庭资产未来推演器：房贷、车贷、投资组合、养娃开销与一次性大事件，算算小家今天躺平能躺多久。" />
+    <title>小家躺多久 · 家庭资产推演日记</title>
+    <meta name="description" content="治愈手绘风中国家庭资产未来推演：算算小家今天躺平能躺多久，支持多家庭云端保存、24小时分享图与豆包/Gemini/MCP 接入。" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <div id="app" class="page-shell">
-      <!-- 顶部导航 -->
+      <!-- 顶部精简导航 -->
       <header class="topbar">
         <div class="brand">
           <div class="brand-badge" aria-hidden="true">
-            <svg viewBox="0 0 48 48" width="38" height="38" fill="none">
+            <svg viewBox="0 0 48 48" width="36" height="36" fill="none">
               <circle cx="24" cy="24" r="22" fill="#FFE8A3" stroke="#4A3B32" stroke-width="2.5"/>
               <path d="M12 26c0-6 5-11 12-11s12 5 12 11c0 5-4 9-12 9s-12-4-12-9z" fill="#FFB86F" stroke="#4A3B32" stroke-width="2.2"/>
               <path d="M14 19l-2-6 6 3M34 19l2-6-6 3" fill="#FFB86F" stroke="#4A3B32" stroke-width="2.2" stroke-linejoin="round"/>
@@ -24,15 +24,15 @@
             </svg>
           </div>
           <div>
-            <div class="brand-title">小家躺多久 <span class="beta-pill" id="modeBadge">体验沙盒</span></div>
-            <div class="brand-sub" id="householdMeta">中国家庭未来资产推演 · Cloudflare D1 驱动</div>
+            <div class="brand-title">小家躺多久 <span class="beta-pill" id="modeBadge">演示模式</span></div>
+            <div class="brand-sub" id="householdMeta">15 秒算清小家未来 25 年的财富底气</div>
           </div>
         </div>
 
         <div class="top-actions" id="topActions">
-          <button class="btn btn-cream" id="btnAccrue" title="按预设收益率与月供自动推进结算">⚡ 自动演进</button>
-          <button class="btn btn-peach" id="btnShare">📸 24h 分享图</button>
-          <button class="btn btn-matcha" id="btnAuth">🔑 连接 D1</button>
+          <button class="btn btn-cream edit-only" id="btnWizard">✨ 快速向导</button>
+          <button class="btn btn-peach" id="btnShare">📸 分享图</button>
+          <button class="btn btn-matcha" id="btnAuth">👤 登录 / 注册</button>
         </div>
       </header>
 
@@ -44,22 +44,22 @@
         <div class="hero-left">
           <div class="rank-row">
             <span class="rank-pill" id="rankBadge">🧋 奶茶与房贷松绑期</span>
-            <span class="age-pill" id="agePill">32 岁 → 55 岁退休</span>
+            <button class="age-pill age-btn" id="agePill" title="点击修改小家名称与年龄">32 岁 → 55 岁退休 ✏️</button>
           </div>
-          <p class="hero-kicker">如果今天立刻停止工作收入，现有流动资产还能让小家躺平：</p>
+          <p class="hero-kicker">如果今天立刻停止打工，现有流动资产还能让小家躺平：</p>
           <h1 class="hero-number" id="lieFlatText">计算中...</h1>
-          <p class="hero-tagline" id="rankTagline">正在加载你的家庭资产蓝图…</p>
+          <p class="hero-tagline" id="rankTagline">正在生成你的家庭资产蓝图…</p>
 
           <div class="kpi-grid">
             <div class="kpi-box kpi-yellow">
               <span class="kpi-label">总资产</span>
               <strong class="kpi-val" id="kpiAssets">-</strong>
-              <small class="kpi-sub" id="kpiLiquid">流动资产 -</small>
+              <small class="kpi-sub" id="kpiLiquid">流动 -</small>
             </div>
             <div class="kpi-box kpi-peach">
               <span class="kpi-label">总负债</span>
               <strong class="kpi-val" id="kpiLiab">-</strong>
-              <small class="kpi-sub" id="kpiMonthlyDebt">当前月供 -</small>
+              <small class="kpi-sub" id="kpiMonthlyDebt">月供 -</small>
             </div>
             <div class="kpi-box kpi-matcha">
               <span class="kpi-label">当前净资产</span>
@@ -82,61 +82,63 @@
         </div>
       </section>
 
-      <!-- 未来推演图表 + 趣味压力测试 -->
+      <!-- 未来推演图表 + 趣味对比 -->
       <section class="card chart-section">
         <div class="section-head">
           <div>
-            <h2>📈 未来家庭财富曲线推演</h2>
-            <p class="section-desc">按月复利、公积金定投、房贷月供递减与一次性大额支付自动联动</p>
+            <h2>📈 未来财富推演</h2>
+            <p class="section-desc">鼠标移到曲线上可看每一年净资产与人生大事件</p>
           </div>
           <div class="years-control">
-            <label for="yearsRange">推演跨度：<strong id="yearsVal">25</strong> 年</label>
+            <label for="yearsRange">看未来 <strong id="yearsVal">25</strong> 年</label>
             <input type="range" id="yearsRange" min="5" max="40" step="1" value="25" />
           </div>
         </div>
 
         <div class="scenario-bar" id="scenarioBar">
-          <span class="scenario-label">🎲 趣味压力测试 / A·B 对比：</span>
+          <span class="scenario-label">🎲 试试假设：</span>
           <button class="chip active" data-sc="base">基准路线</button>
-          <button class="chip" data-sc="prepay30">💸 立刻提前还贷 30万</button>
+          <button class="chip" data-sc="prepay30">💸 提前还贷 30万</button>
           <button class="chip" data-sc="salary80">📉 降薪 20%</button>
-          <button class="chip" data-sc="noFlex">✂️ 砍掉灵活机动支出</button>
+          <button class="chip" data-sc="noFlex">✂️ 砍掉机动消费</button>
           <button class="chip" data-sc="rateDown">🏦 房贷降息 0.5%</button>
-          <button class="chip" data-sc="bear">🐻 投资年化 -2%</button>
+          <button class="chip" data-sc="bear">🐻 投资收益 -2%</button>
         </div>
 
         <div id="scenarioDiff" class="scenario-diff hidden"></div>
 
-        <div class="chart-wrap" id="chartWrap">
-          <svg id="projectionSvg" class="projection-svg" viewBox="0 0 920 340" preserveAspectRatio="xMidYMid meet"></svg>
+        <div class="chart-wrap">
+          <svg id="projectionSvg" class="projection-svg" viewBox="0 0 920 330" preserveAspectRatio="xMidYMid meet"></svg>
           <div id="chartTooltip" class="chart-tooltip hidden"></div>
         </div>
 
         <div class="chart-legend">
-          <span><i class="dot dot-net"></i> 基准净资产</span>
+          <span><i class="dot dot-net"></i> 净资产</span>
           <span><i class="dot dot-assets"></i> 总资产</span>
           <span><i class="dot dot-liab"></i> 剩余负债</span>
-          <span id="legendCompare" class="hidden"><i class="dot dot-compare"></i> 对比方案净资产（虚线）</span>
+          <span id="legendCompare" class="hidden"><i class="dot dot-compare"></i> 假设方案（虚线）</span>
         </div>
 
-        <!-- 人生里程碑 -->
         <div class="milestones-wrap" id="milestonesWrap"></div>
       </section>
 
-      <!-- 资产 / 负债 / 收支 / AI 接入 管理台 -->
+      <!-- 简洁化账本管理区（直接内联改金额） -->
       <section class="card manager-section">
-        <div class="tabs" id="mainTabs">
-          <button class="tab active" data-tab="assets">👛 资产组合 (<span id="cntAssets">0</span>)</button>
-          <button class="tab" data-tab="liabilities">🏠 房贷与负债 (<span id="cntLiab">0</span>)</button>
-          <button class="tab" data-tab="cashflows">💸 收支 / 机动与一次性项 (<span id="cntCf">0</span>)</button>
-          <button class="tab" data-tab="logs">🤖 AI 接入与变更日记</button>
+        <div class="tabs-bar">
+          <div class="tabs" id="mainTabs">
+            <button class="tab active" data-tab="assets">👛 资产 (<span id="cntAssets">0</span>)</button>
+            <button class="tab" data-tab="liabilities">🏠 负债 (<span id="cntLiab">0</span>)</button>
+            <button class="tab" data-tab="cashflows">💸 收支与大事件 (<span id="cntCf">0</span>)</button>
+            <button class="tab" data-tab="ai">🤖 AI 助手</button>
+          </div>
+          <button class="btn btn-sm btn-cream edit-only" id="btnAccrue" title="按预设收益率与月供自动推进结算">⚡ 按预设推进结算</button>
         </div>
 
         <!-- Tab 1: 资产 -->
         <div class="tab-panel" id="panel-assets">
           <div class="panel-toolbar">
-            <p class="panel-tip">设置每项资产的<strong>当前绝对值</strong>、预期年化收益与每月定投/增减额，开启「自动演进」后可随时间自增。</p>
-            <button class="btn btn-matcha btn-sm edit-only" id="btnAddAsset">+ 新增资产项</button>
+            <p class="panel-tip">直接点击金额数字或点 <strong>-1万 / +1万</strong> 即可即时修改并联动上方曲线。</p>
+            <button class="btn btn-matcha btn-sm edit-only" id="btnAddAsset">+ 记一笔资产</button>
           </div>
           <div class="item-grid" id="assetsList"></div>
         </div>
@@ -144,8 +146,8 @@
         <!-- Tab 2: 负债 -->
         <div class="tab-panel hidden" id="panel-liabilities">
           <div class="panel-toolbar">
-            <p class="panel-tip">支持商贷 LPR、公积金贷、车贷与消费分期，自动按等额本息/等额本金逐月扣减剩余本金。</p>
-            <button class="btn btn-peach btn-sm edit-only" id="btnAddLiab">+ 新增负债项</button>
+            <p class="panel-tip">直接修改房贷/车贷剩余本金，系统自动按等额本息或等额本金逐月扣减。</p>
+            <button class="btn btn-peach btn-sm edit-only" id="btnAddLiab">+ 记一笔负债</button>
           </div>
           <div class="item-grid" id="liabilitiesList"></div>
         </div>
@@ -153,37 +155,40 @@
         <!-- Tab 3: 收支与大事件 -->
         <div class="tab-panel hidden" id="panel-cashflows">
           <div class="panel-toolbar">
-            <p class="panel-tip">支持<strong>每月 / 每季 / 每年 / 一次性大额支付</strong>（如换车、旅游、孩子择校、提前还商贷），可标记为「灵活机动项」。</p>
-            <button class="btn btn-sky btn-sm edit-only" id="btnAddCf">+ 新增收支/一次性事件</button>
+            <p class="panel-tip">支持<strong>每月 / 每年 / 一次性大额支付</strong>（换车、旅游、提前还房贷）及灵活机动项。</p>
+            <button class="btn btn-sky btn-sm edit-only" id="btnAddCf">+ 加一条收支/事件</button>
           </div>
           <div class="item-grid" id="cashflowsList"></div>
         </div>
 
-        <!-- Tab 4: AI 接入与日志 -->
-        <div class="tab-panel hidden" id="panel-logs">
+        <!-- Tab 4: AI 助手与日志 -->
+        <div class="tab-panel hidden" id="panel-ai">
+          <div id="aiTokenCard" class="ai-token-card"></div>
           <div class="ai-guide-grid">
             <div class="ai-box">
-              <h3>🔌 豆包 / 扣子 & Gemini 接入（OpenAPI 3.1）</h3>
-              <p>在豆包（扣子插件）或 Gemini Actions 中直接导入下方 OpenAPI 地址，认证方式选 <code>Bearer Token</code> 或 Header <code>X-API-Key</code>：</p>
-              <div class="code-line" id="openapiUrlBox">https://wealth.superunderspin.com/openapi.json</div>
+              <h3>🔌 豆包 / 扣子 & Gemini 接入</h3>
+              <p>导入下方 OpenAPI 地址，Header 填你的家庭专属密钥（<code>Authorization: Bearer 密钥</code>）：</p>
+              <div class="code-line" id="openapiUrlBox"></div>
             </div>
             <div class="ai-box">
-              <h3>🧠 Remote MCP 接入（Antigravity / Claude / Cursor）</h3>
-              <p>使用 Streamable HTTP 协议连接下方端点，并在 Header 中带上 <code>Authorization: Bearer 你的密钥</code>：</p>
-              <div class="code-line" id="mcpUrlBox">https://wealth.superunderspin.com/mcp</div>
+              <h3>🧠 Remote MCP 接入</h3>
+              <p>在 Antigravity / Claude / Cursor 中配置 Streamable HTTP 端点：</p>
+              <div class="code-line" id="mcpUrlBox"></div>
             </div>
           </div>
-          <h3 class="logs-title">📝 最近 D1 绝对值变更与自动演进日志</h3>
-          <div class="logs-list" id="logsList"></div>
+          <details class="logs-details">
+            <summary>📝 查看最近余额变更记录 (<span id="cntLogs">0</span>)</summary>
+            <div class="logs-list" id="logsList"></div>
+          </details>
         </div>
       </section>
 
       <footer class="footer">
-        <p>小家躺多久 · 治愈系家庭财务推演工具 · 数据实时持久化于 Cloudflare D1</p>
+        <p>小家躺多久 · 治愈系家庭财务推演日记</p>
       </footer>
     </div>
 
-    <!-- 通用弹窗：鉴权 / 编辑 / 分享图 -->
+    <!-- 通用弹窗 -->
     <div id="modalBackdrop" class="modal-backdrop hidden">
       <div class="modal-card" id="modalCard">
         <div class="modal-head">

@@ -1,6 +1,7 @@
 import { calcMonthlyLoanStep, runHouseholdProjection } from "./shared/projection.mjs";
 
-const SHARE_TTL_MS = 24 * 60 * 60 * 1000; // 1天（24小时）有效，可重复只读访问并生成分享图
+const SHARE_TTL_MS = 24 * 60 * 60 * 1000; // 24小时（1天）有效
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 登录态 30 天有效
 const DEFAULT_HH = "default";
 
 function corsHeaders(request) {
@@ -24,41 +25,214 @@ function json(data, status = 200, request = null, extra = {}) {
   });
 }
 
+function bytesToHex(bytes) {
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function randomHex(byteLen = 16) {
+  const bytes = new Uint8Array(byteLen);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+function randomId(prefix) {
+  return `${prefix}_${randomHex(9)}`;
+}
+
 async function sha256Bytes(text) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(text)));
   return new Uint8Array(buf);
 }
 
-/** 常量时间密钥比对（防时序攻击） */
-async function verifyApiKey(request, env) {
-  const expected = env.AI_API_KEY;
-  if (!expected) return { ok: false, reason: "服务端尚未配置 AI_API_KEY Secret" };
+async function sha256Hex(text) {
+  return bytesToHex(await sha256Bytes(text));
+}
 
+function constantTimeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  if (crypto.subtle.timingSafeEqual) return crypto.subtle.timingSafeEqual(a, b);
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+/* ---------------- PBKDF2-SHA256 密码密文存储与校验 ---------------- */
+
+async function hashPassword(password) {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" }, key, 256);
+  return `pbkdf2$100000$${bytesToHex(salt)}$${bytesToHex(new Uint8Array(bits))}`;
+}
+
+async function verifyPassword(password, stored) {
+  const parts = String(stored || "").split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+  const iterations = Number(parts[1]);
+  const salt = hexToBytes(parts[2]);
+  const expected = hexToBytes(parts[3]);
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations, hash: "SHA-256" }, key, 256);
+  return constantTimeEqual(new Uint8Array(bits), expected);
+}
+
+/* ---------------- HMAC-SHA256 无状态 Session 签发与校验 ---------------- */
+
+function base64UrlEncode(str) {
+  return btoa(unescape(encodeURIComponent(str))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlDecode(b64) {
+  const padded = b64.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64.length + 3) % 4);
+  return decodeURIComponent(escape(atob(padded)));
+}
+
+async function signSessionToken(payload, secret) {
+  const data = base64UrlEncode(JSON.stringify(payload));
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data));
+  return `sess_${data}.${bytesToHex(new Uint8Array(sig))}`;
+}
+
+async function verifySessionToken(token, secret) {
+  if (!token || !token.startsWith("sess_") || !secret) return null;
+  const raw = token.slice(5);
+  const dot = raw.indexOf(".");
+  if (dot < 1) return null;
+  const data = raw.slice(0, dot);
+  const sigHex = raw.slice(dot + 1);
+  if (!/^[0-9a-f]{64}$/.test(sigHex)) return null;
+
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const expectedSig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data)));
+  if (!constantTimeEqual(hexToBytes(sigHex), expectedSig)) return null;
+
+  try {
+    const payload = JSON.parse(base64UrlDecode(data));
+    if (!payload.exp || payload.exp < Date.now()) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function extractBearer(request) {
   const auth = request.headers.get("Authorization") || "";
-  let provided = "";
-  if (auth.toLowerCase().startsWith("bearer ")) {
-    provided = auth.slice(7).trim();
-  } else if (request.headers.get("X-API-Key")) {
-    provided = request.headers.get("X-API-Key").trim();
-  } else {
-    const url = new URL(request.url);
-    if (url.searchParams.get("api_key")) {
-      provided = url.searchParams.get("api_key").trim();
+  if (auth.toLowerCase().startsWith("bearer ")) return auth.slice(7).trim();
+  if (request.headers.get("X-API-Key")) return request.headers.get("X-API-Key").trim();
+  const url = new URL(request.url);
+  if (url.searchParams.get("api_key")) return url.searchParams.get("api_key").trim();
+  return "";
+}
+
+/** 统一多租户鉴权：支持 1) 网页登录 Session 2) 家庭专属 AI Token 3) 全局 Master AI_API_KEY */
+async function resolveAuth(request, env) {
+  const token = extractBearer(request);
+  if (!token) return { ok: false, reason: "请先登录账号，或通过 Authorization: Bearer 传入家庭专属 AI 密钥" };
+
+  // 1. 网页 Session Token
+  if (token.startsWith("sess_")) {
+    const payload = await verifySessionToken(token, env.AI_API_KEY || "fallback-secret");
+    if (!payload) return { ok: false, reason: "登录已过期，请重新登录" };
+    return { ok: true, mode: "session", userId: payload.uid, username: payload.username, householdId: payload.hid };
+  }
+
+  // 2. 家庭专属 AI Token（存入 users.ai_token_hash）
+  if (token.startsWith("xj_u_")) {
+    const hash = await sha256Hex(token);
+    const user = await env.DB.prepare("SELECT id, username, household_id FROM users WHERE ai_token_hash = ?").bind(hash).first();
+    if (!user) return { ok: false, reason: "家庭 AI 密钥无效或已重置" };
+    return { ok: true, mode: "ai_token", userId: user.id, username: user.username, householdId: user.household_id };
+  }
+
+  // 3. 全局 Master AI_API_KEY（兼容之前生成的密钥，操作 default 家庭）
+  if (env.AI_API_KEY) {
+    const [a, b] = await Promise.all([sha256Bytes(token), sha256Bytes(env.AI_API_KEY)]);
+    if (constantTimeEqual(a, b)) {
+      return { ok: true, mode: "master_key", userId: "master", username: "admin", householdId: DEFAULT_HH };
     }
   }
 
-  if (!provided) return { ok: false, reason: "缺少鉴权密钥（请通过 Authorization: Bearer <KEY> 或 X-API-Key 传入）" };
-
-  const [a, b] = await Promise.all([sha256Bytes(provided), sha256Bytes(expected)]);
-  const equal = crypto.subtle.timingSafeEqual ? crypto.subtle.timingSafeEqual(a, b) : a.every((v, i) => v === b[i]);
-  return equal ? { ok: true } : { ok: false, reason: "鉴权密钥无效" };
+  return { ok: false, reason: "鉴权凭证无效" };
 }
 
-function randomId(prefix) {
-  const bytes = new Uint8Array(9);
-  crypto.getRandomValues(bytes);
-  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-  return `${prefix}_${hex}`;
+/* ---------------- 新家庭初始化（支持新手引导快速值） ---------------- */
+
+async function seedNewHousehold(db, householdId, householdName, quick = null) {
+  const now = new Date().toISOString();
+  const currentAge = Number(quick?.current_age || 32);
+  const retireAge = Number(quick?.retire_age || 55);
+  const cityTier = quick?.city_tier || "新一线";
+
+  await db
+    .prepare(
+      `INSERT INTO households (id, name, pin_hash, current_age, retire_age, target_age, inflation_rate, city_tier, last_accrued_at, created_at, updated_at)
+       VALUES (?, ?, NULL, ?, ?, 65, 2.0, ?, ?, ?, ?)`
+    )
+    .bind(householdId, householdName, currentAge, retireAge, cityTier, now, now, now)
+    .run();
+
+  const liquidTotal = quick?.liquid_assets !== undefined ? Number(quick.liquid_assets) : 500000;
+  const cashPart = Math.round(liquidTotal * 0.4);
+  const fundPart = Math.max(0, liquidTotal - cashPart);
+  const propertyVal = quick?.property_value !== undefined ? Number(quick.property_value) : 2600000;
+  const mortgageVal = quick?.mortgage_balance !== undefined ? Number(quick.mortgage_balance) : 1100000;
+  const monthlyIncome = quick?.monthly_income !== undefined ? Number(quick.monthly_income) : 32000;
+  const monthlyExpense = quick?.monthly_expense !== undefined ? Number(quick.monthly_expense) : 11000;
+
+  const assetRows = [
+    [randomId("a"), householdId, "活期与稳健存款", "cash", cashPart, 2.2, 3000, 1, 1, "流动备用金", now],
+    [randomId("a"), householdId, "指数基金与投资组合", "fund", fundPart, 6.8, 3000, 1, 1, "长期复利配置", now],
+    [randomId("a"), householdId, "公积金账户", "provident", 80000, 1.5, 4000, 1, 1, "双边缴存可抵月供", now],
+  ];
+  if (propertyVal > 0) {
+    assetRows.push([randomId("a"), householdId, "自住房产估值", "property", propertyVal, 1.0, 0, 1, 0, "自住房", now]);
+  }
+  for (const r of assetRows) {
+    await db
+      .prepare(
+        `INSERT INTO assets (id, household_id, name, category, balance, annual_return_rate, monthly_delta, auto_accrue, is_liquid, note, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(...r)
+      .run();
+  }
+
+  if (mortgageVal > 0) {
+    await db
+      .prepare(
+        `INSERT INTO liabilities (id, household_id, name, category, balance, annual_rate, remaining_months, repayment_method, auto_accrue, note, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(randomId("l"), householdId, "家庭房贷 (LPR)", "mortgage_commercial", mortgageVal, 3.25, 240, "equal_payment", 1, "等额本息", now)
+      .run();
+  }
+
+  const endWorkYear = new Date().getFullYear() + Math.max(1, retireAge - currentAge);
+  const cfRows = [
+    [randomId("c"), householdId, "家庭税后月薪合计", "income", "salary", monthlyIncome, "monthly", new Date().getFullYear(), endWorkYear, null, 3.0, 0, "可拆分为夫妻两项", now],
+    [randomId("c"), householdId, "日常吃穿住行开销", "expense", "living", monthlyExpense, "monthly", new Date().getFullYear(), 2065, null, 2.0, 0, "随通胀温和增长", now],
+    [randomId("c"), householdId, "年度旅行与机动预算", "expense", "flexible", 20000, "yearly", new Date().getFullYear(), 2055, null, 2.0, 1, "灵活机动项，手紧可削减", now],
+    [randomId("c"), householdId, "未来换车一次性预算", "expense", "flexible", 200000, "once", new Date().getFullYear() + 4, new Date().getFullYear() + 4, `${new Date().getFullYear() + 4}-06`, 0, 1, "一次性大额支出示例", now],
+  ];
+  for (const r of cfRows) {
+    await db
+      .prepare(
+        `INSERT INTO cashflows (id, household_id, name, direction, category, amount, frequency, start_year, end_year, trigger_ym, growth_rate, is_flexible, note, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(...r)
+      .run();
+  }
 }
 
 async function loadHouseholdState(db, householdId = DEFAULT_HH) {
@@ -95,23 +269,11 @@ async function logBalanceChange(db, { householdId, targetType, targetId, targetN
       `INSERT INTO balance_logs (id, household_id, target_type, target_id, target_name, old_value, new_value, source, note, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .bind(
-      randomId("log"),
-      householdId,
-      targetType,
-      targetId,
-      targetName,
-      oldValue ?? null,
-      Number(newValue),
-      source,
-      note || "",
-      new Date().toISOString()
-    )
+    .bind(randomId("log"), householdId, targetType, targetId, targetName, oldValue ?? null, Number(newValue), source, note || "", new Date().toISOString())
     .run();
 }
 
-/** 按预设自动自增/自减演进 N 个月并写回 D1 绝对值 */
-async function applyAutoAccrue(db, householdId = DEFAULT_HH, monthsOverride = null, source = "auto_accrue") {
+async function applyAutoAccrue(db, householdId, monthsOverride = null, source = "auto_accrue") {
   const state = await loadHouseholdState(db, householdId);
   if (!state) throw new Error("家庭档案不存在");
 
@@ -151,7 +313,7 @@ async function applyAutoAccrue(db, householdId = DEFAULT_HH, monthsOverride = nu
         oldValue: oldVal,
         newValue: newVal,
         source,
-        note: `自动演进 ${monthsToRun} 个月（年化 ${asset.annual_return_rate}%，月增减 ¥${monthlyDelta}）`,
+        note: `自动演进 ${monthsToRun} 个月`,
       });
       changes.push({ type: "asset", name: asset.name, oldValue: oldVal, newValue: newVal });
     }
@@ -181,7 +343,7 @@ async function applyAutoAccrue(db, householdId = DEFAULT_HH, monthsOverride = nu
         oldValue: oldVal,
         newValue: newVal,
         source,
-        note: `自动还款扣减 ${monthsToRun} 期（剩余 ${rem} 期）`,
+        note: `自动还款 ${monthsToRun} 期（剩 ${rem} 期）`,
       });
       changes.push({ type: "liability", name: loan.name, oldValue: oldVal, newValue: newVal, remainingMonths: rem });
     }
@@ -191,12 +353,10 @@ async function applyAutoAccrue(db, householdId = DEFAULT_HH, monthsOverride = nu
   return { monthsApplied: monthsToRun, changes };
 }
 
-/** 统一业务动作（供前端 API、OpenAPI REST、MCP Tool 三端复用） */
-async function setAssetBalance(db, params, source = "ai") {
-  const householdId = params.household_id || DEFAULT_HH;
+async function setAssetBalance(db, householdId, params, source = "ui") {
   const nowIso = new Date().toISOString();
   const balance = Number(params.balance);
-  if (!Number.isFinite(balance) || balance < 0) throw new Error("balance 必须为非负数字（单位：元）");
+  if (!Number.isFinite(balance) || balance < 0) throw new Error("金额必须为非负数字");
 
   let existing = null;
   if (params.id) {
@@ -236,10 +396,9 @@ async function setAssetBalance(db, params, source = "ai") {
       source,
       note: params.reason || params.note || "更新绝对值余额",
     });
-
     return { action: "updated", id: existing.id, name: newName, oldBalance: existing.balance, newBalance: balance };
   } else {
-    if (!params.name) throw new Error("新增资产必须提供 name");
+    if (!params.name) throw new Error("新增资产必须提供名称");
     const id = params.id || randomId("a");
     const cat = params.category || "other";
     const isLiquid = params.is_liquid !== undefined ? (params.is_liquid ? 1 : 0) : cat === "property" ? 0 : 1;
@@ -248,41 +407,18 @@ async function setAssetBalance(db, params, source = "ai") {
         `INSERT INTO assets (id, household_id, name, category, balance, annual_return_rate, monthly_delta, auto_accrue, is_liquid, note, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .bind(
-        id,
-        householdId,
-        params.name,
-        cat,
-        balance,
-        Number(params.annual_return_rate ?? 2.5),
-        Number(params.monthly_delta ?? 0),
-        params.auto_accrue === false ? 0 : 1,
-        isLiquid,
-        params.note || "",
-        nowIso
-      )
+      .bind(id, householdId, params.name, cat, balance, Number(params.annual_return_rate ?? 2.5), Number(params.monthly_delta ?? 0), params.auto_accrue === false ? 0 : 1, isLiquid, params.note || "", nowIso)
       .run();
 
-    await logBalanceChange(db, {
-      householdId,
-      targetType: "asset",
-      targetId: id,
-      targetName: params.name,
-      oldValue: 0,
-      newValue: balance,
-      source,
-      note: params.reason || "新增资产项",
-    });
-
+    await logBalanceChange(db, { householdId, targetType: "asset", targetId: id, targetName: params.name, oldValue: 0, newValue: balance, source, note: params.reason || "新增资产" });
     return { action: "created", id, name: params.name, oldBalance: 0, newBalance: balance };
   }
 }
 
-async function setLiabilityBalance(db, params, source = "ai") {
-  const householdId = params.household_id || DEFAULT_HH;
+async function setLiabilityBalance(db, householdId, params, source = "ui") {
   const nowIso = new Date().toISOString();
   const balance = Number(params.balance);
-  if (!Number.isFinite(balance) || balance < 0) throw new Error("balance 必须为非负数字（单位：元）");
+  if (!Number.isFinite(balance) || balance < 0) throw new Error("金额必须为非负数字");
 
   let existing = null;
   if (params.id) {
@@ -320,63 +456,36 @@ async function setLiabilityBalance(db, params, source = "ai") {
       oldValue: existing.balance,
       newValue: balance,
       source,
-      note: params.reason || params.note || "更新负债剩余本金",
+      note: params.reason || params.note || "更新剩余本金",
     });
-
     return { action: "updated", id: existing.id, name: newName, oldBalance: existing.balance, newBalance: balance };
   } else {
-    if (!params.name) throw new Error("新增负债必须提供 name");
+    if (!params.name) throw new Error("新增负债必须提供名称");
     const id = params.id || randomId("l");
     await db
       .prepare(
         `INSERT INTO liabilities (id, household_id, name, category, balance, annual_rate, remaining_months, repayment_method, auto_accrue, note, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .bind(
-        id,
-        householdId,
-        params.name,
-        params.category || "other",
-        balance,
-        Number(params.annual_rate ?? 3.2),
-        Number(params.remaining_months ?? 120),
-        params.repayment_method || "equal_payment",
-        params.auto_accrue === false ? 0 : 1,
-        params.note || "",
-        nowIso
-      )
+      .bind(id, householdId, params.name, params.category || "other", balance, Number(params.annual_rate ?? 3.2), Number(params.remaining_months ?? 120), params.repayment_method || "equal_payment", params.auto_accrue === false ? 0 : 1, params.note || "", nowIso)
       .run();
 
-    await logBalanceChange(db, {
-      householdId,
-      targetType: "liability",
-      targetId: id,
-      targetName: params.name,
-      oldValue: 0,
-      newValue: balance,
-      source,
-      note: params.reason || "新增负债项",
-    });
-
+    await logBalanceChange(db, { householdId, targetType: "liability", targetId: id, targetName: params.name, oldValue: 0, newValue: balance, source, note: params.reason || "新增负债" });
     return { action: "created", id, name: params.name, oldBalance: 0, newBalance: balance };
   }
 }
 
-async function upsertCashflowRule(db, params, source = "ai") {
-  const householdId = params.household_id || DEFAULT_HH;
+async function upsertCashflowRule(db, householdId, params, source = "ui") {
   const nowIso = new Date().toISOString();
   const amount = Number(params.amount);
-  if (!Number.isFinite(amount) || amount < 0) throw new Error("amount 必须为非负数字（单位：元）");
+  if (!Number.isFinite(amount) || amount < 0) throw new Error("金额必须为非负数字");
 
   let existing = null;
   if (params.id) {
     existing = await db.prepare("SELECT * FROM cashflows WHERE id = ? AND household_id = ?").bind(params.id, householdId).first();
   }
   if (!existing && params.name) {
-    existing = await db
-      .prepare("SELECT * FROM cashflows WHERE household_id = ? AND name = ?")
-      .bind(householdId, params.name)
-      .first();
+    existing = await db.prepare("SELECT * FROM cashflows WHERE household_id = ? AND name = ?").bind(householdId, params.name).first();
   }
 
   const direction = params.direction || existing?.direction || "expense";
@@ -399,19 +508,10 @@ async function upsertCashflowRule(db, params, source = "ai") {
       .bind(newName, direction, category, amount, frequency, startYear, endYear, triggerYm, growthRate, isFlexible, note, nowIso, existing.id, householdId)
       .run();
 
-    await logBalanceChange(db, {
-      householdId,
-      targetType: "cashflow",
-      targetId: existing.id,
-      targetName: newName,
-      oldValue: existing.amount,
-      newValue: amount,
-      source,
-      note: params.reason || `更新${frequency}收支规则`,
-    });
+    await logBalanceChange(db, { householdId, targetType: "cashflow", targetId: existing.id, targetName: newName, oldValue: existing.amount, newValue: amount, source, note: params.reason || "更新收支规则" });
     return { action: "updated", id: existing.id, name: newName, amount, frequency };
   } else {
-    if (!params.name) throw new Error("新增收支规则必须提供 name");
+    if (!params.name) throw new Error("新增收支项必须提供名称");
     const id = params.id || randomId("c");
     await db
       .prepare(
@@ -421,21 +521,12 @@ async function upsertCashflowRule(db, params, source = "ai") {
       .bind(id, householdId, params.name, direction, category, amount, frequency, startYear, endYear, triggerYm, growthRate, isFlexible, note, nowIso)
       .run();
 
-    await logBalanceChange(db, {
-      householdId,
-      targetType: "cashflow",
-      targetId: id,
-      targetName: params.name,
-      oldValue: 0,
-      newValue: amount,
-      source,
-      note: params.reason || `新增${frequency}收支项`,
-    });
+    await logBalanceChange(db, { householdId, targetType: "cashflow", targetId: id, targetName: params.name, oldValue: 0, newValue: amount, source, note: params.reason || "新增收支项" });
     return { action: "created", id, name: params.name, amount, frequency };
   }
 }
 
-async function createShareSnapshot(db, origin, householdId = DEFAULT_HH, title = null, scenario = {}) {
+async function createShareSnapshot(db, origin, householdId, title = null, scenario = {}) {
   const state = await loadHouseholdState(db, householdId);
   if (!state) throw new Error("家庭档案不存在");
 
@@ -446,7 +537,6 @@ async function createShareSnapshot(db, origin, householdId = DEFAULT_HH, title =
   const expiresAt = new Date(now + SHARE_TTL_MS).toISOString();
   const shareTitle = title || `${state.household.name} · 资产推演战报`;
 
-  // 清理已过期分享记录，保持数据库整洁
   await db.prepare("DELETE FROM share_links WHERE expires_at < ?").bind(createdAt).run();
 
   const snapshot = {
@@ -465,177 +555,135 @@ async function createShareSnapshot(db, origin, householdId = DEFAULT_HH, title =
     .bind(token, householdId, shareTitle, JSON.stringify(snapshot), JSON.stringify(projection.summary), createdAt, expiresAt)
     .run();
 
-  return {
-    token,
-    title: shareTitle,
-    share_url: `${origin}/?share=${token}`,
-    valid_hours: 24,
-    expires_at: expiresAt,
-    summary: projection.summary,
-  };
+  return { token, title: shareTitle, share_url: `${origin}/?share=${token}`, valid_hours: 24, expires_at: expiresAt, summary: projection.summary };
 }
 
-/* ---------------- MCP Server (Streamable HTTP JSON-RPC 2.0) ---------------- */
+/* ---------------- MCP Tools & OpenAPI 3.1 ---------------- */
 
 const MCP_TOOLS = [
   {
     name: "get_wealth_overview",
-    description: "获取《小家躺多久》D1数据库中的当前家庭资产、负债、收支规则与未来25年推演结论（含立即躺平年限、FIRE年份、段位与近期变更日志）。",
-    inputSchema: {
-      type: "object",
-      properties: {
-        years: { type: "number", description: "推演年数（默认25，范围5-40）" },
-      },
-    },
+    description: "获取当前登录家庭在 D1 中的资产、负债、收支规则与未来推演结论（含今天立刻躺平年限、FIRE年份、段位与近期日志）。",
+    inputSchema: { type: "object", properties: { years: { type: "number", description: "推演年数（默认25）" } } },
   },
   {
     name: "set_asset_balance",
-    description: "直接修改或新增某项家庭资产的D1绝对值余额（单位：元）。可按资产名称模糊匹配已有项（如“活期与余额宝”“宽基指数基金组合”），并自动写入修改审计日志。",
+    description: "直接修改或新增家庭某项资产的 D1 绝对值余额（元），支持按名称模糊匹配已有项。",
     inputSchema: {
       type: "object",
       required: ["name", "balance"],
       properties: {
-        id: { type: "string", description: "可选，资产ID" },
-        name: { type: "string", description: "资产名称，如 活期与余额宝 / 宽基指数基金组合 / 黄金" },
-        balance: { type: "number", description: "最新绝对值余额（元），如 380000" },
+        name: { type: "string" },
+        balance: { type: "number" },
         category: { type: "string", enum: ["cash", "deposit", "fund", "stock", "gold", "provident", "property", "other"] },
-        annual_return_rate: { type: "number", description: "可选，预期年化收益率（%），如 6.5" },
-        monthly_delta: { type: "number", description: "可选，每月预设自动增减额（元），如定投 +4000" },
-        auto_accrue: { type: "boolean", description: "是否参与按月自动复利/增减演进" },
-        reason: { type: "string", description: "本次修改说明（记录到审计日志）" },
+        annual_return_rate: { type: "number" },
+        monthly_delta: { type: "number" },
+        auto_accrue: { type: "boolean" },
+        reason: { type: "string" },
       },
     },
   },
   {
     name: "set_liability_balance",
-    description: "直接修改或新增某项家庭负债的D1绝对值剩余本金（单位：元），如提前还房贷后更新商业房贷余额。",
+    description: "直接修改或新增家庭房贷/车贷等负债的剩余本金绝对值（元）。",
     inputSchema: {
       type: "object",
       required: ["name", "balance"],
       properties: {
-        id: { type: "string", description: "可选，负债ID" },
-        name: { type: "string", description: "负债名称，如 商业房贷 / 公积金房贷 / 新能源车贷" },
-        balance: { type: "number", description: "最新剩余本金绝对值（元）" },
+        name: { type: "string" },
+        balance: { type: "number" },
         category: { type: "string", enum: ["mortgage_commercial", "mortgage_provident", "car_loan", "consumer_loan", "other"] },
-        annual_rate: { type: "number", description: "可选，年利率（%），如 3.1" },
-        remaining_months: { type: "number", description: "可选，剩余还款月数" },
+        annual_rate: { type: "number" },
+        remaining_months: { type: "number" },
         repayment_method: { type: "string", enum: ["equal_payment", "equal_principal"] },
-        reason: { type: "string", description: "本次修改说明" },
+        reason: { type: "string" },
       },
     },
   },
   {
     name: "upsert_cashflow_rule",
-    description: "新增或更新家庭收支/一次性大额支付/灵活机动项规则（支持每月、每季、每年、一次性支付及提前还房贷事件）。",
+    description: "新增或修改收支项、一次性大额支付、灵活机动项或提前还房贷事件。",
     inputSchema: {
       type: "object",
       required: ["name", "amount", "direction", "frequency"],
       properties: {
-        name: { type: "string", description: "项目名称，如 买新能源车 / 年终奖 / 提前还商贷 / 孩子夏令营" },
-        direction: { type: "string", enum: ["income", "expense"], description: "收入(income)或支出(expense)" },
-        category: {
-          type: "string",
-          enum: ["salary", "bonus", "rent", "living", "child", "elder", "insurance", "flexible", "prepay_mortgage", "other"],
-        },
-        amount: { type: "number", description: "单次金额（元）" },
-        frequency: { type: "string", enum: ["monthly", "quarterly", "yearly", "once"], description: "频率：monthly/quarterly/yearly/once(一次性)" },
-        start_year: { type: "number", description: "开始年份，如 2026" },
-        end_year: { type: "number", description: "结束年份（可选）" },
-        trigger_ym: { type: "string", description: "当 frequency=once 时的触发年月，如 2028-06" },
-        growth_rate: { type: "number", description: "年增长或通胀率（%）" },
-        is_flexible: { type: "boolean", description: "是否为灵活机动项（手紧时可削减）" },
-        note: { type: "string", description: "备注" },
+        name: { type: "string" },
+        direction: { type: "string", enum: ["income", "expense"] },
+        category: { type: "string", enum: ["salary", "bonus", "rent", "living", "child", "elder", "insurance", "flexible", "prepay_mortgage", "other"] },
+        amount: { type: "number" },
+        frequency: { type: "string", enum: ["monthly", "quarterly", "yearly", "once"] },
+        start_year: { type: "number" },
+        end_year: { type: "number" },
+        trigger_ym: { type: "string" },
+        growth_rate: { type: "number" },
+        is_flexible: { type: "boolean" },
+        note: { type: "string" },
       },
     },
   },
   {
     name: "apply_auto_accrue",
-    description: "根据预设收益率、每月定投增减和房贷还款计划，自动把 D1 数据库中的资产和负债绝对值推进结算到当前月份（或指定推进月数）。",
-    inputSchema: {
-      type: "object",
-      properties: {
-        months: { type: "number", description: "可选，指定推进的月数；不传则按上次结算时间自动补齐到本月" },
-      },
-    },
+    description: "按预设年化收益率、月定投和房贷还款计划，自动把家庭资产与负债绝对值推进结算到本月或指定月数。",
+    inputSchema: { type: "object", properties: { months: { type: "number" } } },
   },
   {
     name: "run_scenario_projection",
-    description: "在不改库的前提下进行压力测试或 A/B 方案对比推演（如降薪、利率变化、立即提前还贷、关闭灵活机动开销）。",
+    description: "在不改库的前提下做压力测试或 A/B 方案对比推演。",
     inputSchema: {
       type: "object",
       properties: {
-        years: { type: "number", description: "推演年数，默认25" },
-        salaryMultiplier: { type: "number", description: "薪资系数，如 0.8 表示降薪20%" },
-        returnDeltaPct: { type: "number", description: "投资年化收益率变化（百分点），如 -2 表示整体降2%" },
-        loanRateDeltaPct: { type: "number", description: "贷款利率变化（百分点），如 -0.5" },
-        extraPrepay: { type: "number", description: "模拟立即额外提前还贷金额（元），如 300000" },
-        includeFlexible: { type: "boolean", description: "是否包含灵活机动项（false=削减所有机动支出）" },
+        years: { type: "number" },
+        salaryMultiplier: { type: "number" },
+        returnDeltaPct: { type: "number" },
+        loanRateDeltaPct: { type: "number" },
+        extraPrepay: { type: "number" },
+        includeFlexible: { type: "boolean" },
       },
     },
   },
   {
     name: "create_share_link",
-    description: "生成1天（24小时）有效的只读分享链接，用户点开即可浏览卡通家庭资产看板并一键保存精美分享长图（24小时内可重复查看）。",
-    inputSchema: {
-      type: "object",
-      properties: {
-        title: { type: "string", description: "可选，分享战报标题" },
-        years: { type: "number", description: "可选，推演年数（默认25）" },
-      },
-    },
+    description: "生成 24 小时（1 天）有效只读分享链接，打开即可查看卡通看板并保存高清分享图。",
+    inputSchema: { type: "object", properties: { title: { type: "string" }, years: { type: "number" } } },
   },
 ];
 
-async function executeAiAction(toolName, args, env, origin) {
+async function executeAiAction(toolName, args, env, origin, householdId) {
   switch (toolName) {
     case "get_wealth_overview": {
-      const state = await loadHouseholdState(env.DB, DEFAULT_HH);
+      const state = await loadHouseholdState(env.DB, householdId);
       const projection = runHouseholdProjection(state, { years: args?.years || 25 });
-      return {
-        summary: projection.summary,
-        milestones: projection.milestones,
-        assets: state.assets,
-        liabilities: state.liabilities,
-        cashflows: state.cashflows,
-        recent_logs: state.logs.slice(0, 8),
-      };
+      return { summary: projection.summary, milestones: projection.milestones, assets: state.assets, liabilities: state.liabilities, cashflows: state.cashflows, recent_logs: state.logs.slice(0, 8) };
     }
     case "set_asset_balance": {
-      const result = await setAssetBalance(env.DB, args || {}, "mcp");
-      const state = await loadHouseholdState(env.DB, DEFAULT_HH);
-      const projection = runHouseholdProjection(state, { years: 25 });
-      return { result, updated_summary: projection.summary };
+      const result = await setAssetBalance(env.DB, householdId, args || {}, "ai");
+      const state = await loadHouseholdState(env.DB, householdId);
+      return { result, updated_summary: runHouseholdProjection(state, { years: 25 }).summary };
     }
     case "set_liability_balance": {
-      const result = await setLiabilityBalance(env.DB, args || {}, "mcp");
-      const state = await loadHouseholdState(env.DB, DEFAULT_HH);
-      const projection = runHouseholdProjection(state, { years: 25 });
-      return { result, updated_summary: projection.summary };
+      const result = await setLiabilityBalance(env.DB, householdId, args || {}, "ai");
+      const state = await loadHouseholdState(env.DB, householdId);
+      return { result, updated_summary: runHouseholdProjection(state, { years: 25 }).summary };
     }
     case "upsert_cashflow_rule": {
-      const result = await upsertCashflowRule(env.DB, args || {}, "mcp");
-      const state = await loadHouseholdState(env.DB, DEFAULT_HH);
-      const projection = runHouseholdProjection(state, { years: 25 });
-      return { result, updated_summary: projection.summary };
+      const result = await upsertCashflowRule(env.DB, householdId, args || {}, "ai");
+      const state = await loadHouseholdState(env.DB, householdId);
+      return { result, updated_summary: runHouseholdProjection(state, { years: 25 }).summary };
     }
     case "apply_auto_accrue": {
-      const result = await applyAutoAccrue(env.DB, DEFAULT_HH, args?.months ?? null, "mcp");
-      const state = await loadHouseholdState(env.DB, DEFAULT_HH);
-      const projection = runHouseholdProjection(state, { years: 25 });
-      return { result, updated_summary: projection.summary };
+      const result = await applyAutoAccrue(env.DB, householdId, args?.months ?? null, "ai");
+      const state = await loadHouseholdState(env.DB, householdId);
+      return { result, updated_summary: runHouseholdProjection(state, { years: 25 }).summary };
     }
     case "run_scenario_projection": {
-      const state = await loadHouseholdState(env.DB, DEFAULT_HH);
-      const baseline = runHouseholdProjection(state, { years: args?.years || 25 });
-      const simulated = runHouseholdProjection(state, args || {});
+      const state = await loadHouseholdState(env.DB, householdId);
       return {
-        baseline_summary: baseline.summary,
-        scenario_summary: simulated.summary,
-        scenario_milestones: simulated.milestones,
+        baseline_summary: runHouseholdProjection(state, { years: args?.years || 25 }).summary,
+        scenario_summary: runHouseholdProjection(state, args || {}).summary,
       };
     }
     case "create_share_link": {
-      return createShareSnapshot(env.DB, origin, DEFAULT_HH, args?.title || null, { years: args?.years || 25 });
+      return createShareSnapshot(env.DB, origin, householdId, args?.title || null, { years: args?.years || 25 });
     }
     default:
       throw new Error(`未知工具: ${toolName}`);
@@ -643,10 +691,8 @@ async function executeAiAction(toolName, args, env, origin) {
 }
 
 async function handleMcpRequest(request, env) {
-  const auth = await verifyApiKey(request, env);
-  if (!auth.ok) {
-    return json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: auth.reason } }, 401, request);
-  }
+  const auth = await resolveAuth(request, env);
+  if (!auth.ok) return json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: auth.reason } }, 401, request);
 
   let body;
   try {
@@ -659,74 +705,34 @@ async function handleMcpRequest(request, env) {
   const origin = new URL(request.url).origin;
 
   if (method === "initialize") {
-    return json(
-      {
-        jsonrpc: "2.0",
-        id,
-        result: {
-          protocolVersion: "2024-11-05",
-          capabilities: { tools: {} },
-          serverInfo: { name: "xiaojia-tangduojiu-mcp", version: "1.0.0" },
-        },
-      },
-      200,
-      request
-    );
+    return json({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "xiaojia-tangduojiu-mcp", version: "2.0.0" } } }, 200, request);
   }
-
   if (method === "notifications/initialized" || method === "ping") {
     return json({ jsonrpc: "2.0", id: id ?? null, result: {} }, 200, request);
   }
-
   if (method === "tools/list") {
     return json({ jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } }, 200, request);
   }
-
   if (method === "tools/call") {
     const toolName = params?.name;
-    const toolArgs = params?.arguments || {};
     try {
-      console.log(JSON.stringify({ message: "mcp tool call", tool: toolName }));
-      const output = await executeAiAction(toolName, toolArgs, env, origin);
-      return json(
-        {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: JSON.stringify(output, null, 2) }],
-          },
-        },
-        200,
-        request
-      );
+      console.log(JSON.stringify({ message: "mcp tool call", tool: toolName, householdId: auth.householdId }));
+      const output = await executeAiAction(toolName, params?.arguments || {}, env, origin, auth.householdId);
+      return json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(output, null, 2) }] } }, 200, request);
     } catch (err) {
-      console.error(JSON.stringify({ message: "mcp tool error", tool: toolName, error: err.message }));
-      return json(
-        {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            isError: true,
-            content: [{ type: "text", text: `执行失败：${err.message}` }],
-          },
-        },
-        200,
-        request
-      );
+      return json({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: `执行失败：${err.message}` }] } }, 200, request);
     }
   }
-
   return json({ jsonrpc: "2.0", id: id ?? null, error: { code: -32601, message: `Method not found: ${method}` } }, 404, request);
 }
 
-/** OpenAPI 3.1.0 文档（豆包/扣子插件、Gemini Gems/Custom Actions 直接导入） */
 function buildOpenApiSpec(origin) {
   return {
     openapi: "3.1.0",
     info: {
-      title: "小家躺多久 · 中国家庭资产推演 AI API",
-      version: "1.0.0",
-      description: "支持豆包（扣子插件）、Gemini 与任意 AI 助手通过强鉴权读写 Cloudflare D1 家庭资产绝对值，运行未来推演并生成 24 小时有效只读分享链接与分享图页面。",
+      title: "小家躺多久 · 多家庭资产推演 AI API",
+      version: "2.0.0",
+      description: "支持豆包（扣子插件）、Gemini 与任意 AI 客户端使用各家庭专属 Bearer Token 隔离读写 Cloudflare D1 家庭资产绝对值，运行未来推演并生成 24 小时有效只读分享链接。",
     },
     servers: [{ url: origin }],
     security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }],
@@ -737,156 +743,13 @@ function buildOpenApiSpec(origin) {
       },
     },
     paths: {
-      "/api/ai/overview": {
-        get: {
-          operationId: "getWealthOverview",
-          summary: "获取家庭资产负债总览与未来推演结论",
-          parameters: [{ name: "years", in: "query", schema: { type: "integer", default: 25 }, description: "推演年数" }],
-          responses: { "200": { description: "成功返回家庭资产、负债、收支与推演结果" } },
-        },
-      },
-      "/api/ai/asset": {
-        post: {
-          operationId: "setAssetBalance",
-          summary: "修改或新增某项资产的D1绝对值余额",
-          requestBody: {
-            required: true,
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  required: ["name", "balance"],
-                  properties: {
-                    name: { type: "string", description: "资产名称，如 活期与余额宝 / 宽基指数基金组合" },
-                    balance: { type: "number", description: "最新绝对值余额（元）" },
-                    category: { type: "string", enum: ["cash", "deposit", "fund", "stock", "gold", "provident", "property", "other"] },
-                    annual_return_rate: { type: "number", description: "预期年化收益率（%）" },
-                    monthly_delta: { type: "number", description: "每月预设增减额（元）" },
-                    reason: { type: "string", description: "修改备注" },
-                  },
-                },
-              },
-            },
-          },
-          responses: { "200": { description: "更新成功并返回最新推演摘要" } },
-        },
-      },
-      "/api/ai/liability": {
-        post: {
-          operationId: "setLiabilityBalance",
-          summary: "修改或新增某项负债（房贷/车贷）的剩余本金绝对值",
-          requestBody: {
-            required: true,
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  required: ["name", "balance"],
-                  properties: {
-                    name: { type: "string", description: "负债名称，如 商业房贷 / 公积金房贷 / 新能源车贷" },
-                    balance: { type: "number", description: "最新剩余本金（元）" },
-                    annual_rate: { type: "number", description: "年利率（%）" },
-                    remaining_months: { type: "integer", description: "剩余月数" },
-                    reason: { type: "string", description: "修改备注" },
-                  },
-                },
-              },
-            },
-          },
-          responses: { "200": { description: "更新成功并返回最新推演摘要" } },
-        },
-      },
-      "/api/ai/cashflow": {
-        post: {
-          operationId: "upsertCashflowRule",
-          summary: "新增或修改收支规则（支持一次性大额支出、年付项、灵活机动项、提前还房贷）",
-          requestBody: {
-            required: true,
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  required: ["name", "amount", "direction", "frequency"],
-                  properties: {
-                    name: { type: "string" },
-                    direction: { type: "string", enum: ["income", "expense"] },
-                    category: { type: "string", enum: ["salary", "bonus", "rent", "living", "child", "elder", "insurance", "flexible", "prepay_mortgage", "other"] },
-                    amount: { type: "number" },
-                    frequency: { type: "string", enum: ["monthly", "quarterly", "yearly", "once"] },
-                    start_year: { type: "integer" },
-                    end_year: { type: "integer" },
-                    trigger_ym: { type: "string", description: "一次性事件执行年月，如 2028-06" },
-                    is_flexible: { type: "boolean" },
-                    note: { type: "string" },
-                  },
-                },
-              },
-            },
-          },
-          responses: { "200": { description: "保存成功" } },
-        },
-      },
-      "/api/ai/accrue": {
-        post: {
-          operationId: "applyAutoAccrue",
-          summary: "按预设收益率与月供规则，自动将D1余额演进结算到当前月份",
-          requestBody: {
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: { months: { type: "integer", description: "可选，指定推进月数" } },
-                },
-              },
-            },
-          },
-          responses: { "200": { description: "自动结算完成" } },
-        },
-      },
-      "/api/ai/project": {
-        post: {
-          operationId: "runScenarioProjection",
-          summary: "运行压力测试或A/B方案推演对比",
-          requestBody: {
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    years: { type: "integer" },
-                    salaryMultiplier: { type: "number" },
-                    returnDeltaPct: { type: "number" },
-                    loanRateDeltaPct: { type: "number" },
-                    extraPrepay: { type: "number" },
-                    includeFlexible: { type: "boolean" },
-                  },
-                },
-              },
-            },
-          },
-          responses: { "200": { description: "推演对比结果" } },
-        },
-      },
-      "/api/ai/share": {
-        post: {
-          operationId: "createShareLink",
-          summary: "生成1天（24小时）有效的只读分享链接（支持网页查看和保存精美分享图）",
-          requestBody: {
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    title: { type: "string" },
-                    years: { type: "integer" },
-                  },
-                },
-              },
-            },
-          },
-          responses: { "200": { description: "返回24小时有效的 share_url 与摘要" } },
-        },
-      },
+      "/api/ai/overview": { get: { operationId: "getWealthOverview", summary: "获取家庭资产负债总览与未来推演结论", parameters: [{ name: "years", in: "query", schema: { type: "integer", default: 25 } }], responses: { "200": { description: "OK" } } } },
+      "/api/ai/asset": { post: { operationId: "setAssetBalance", summary: "修改或新增资产绝对值余额", requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["name", "balance"], properties: { name: { type: "string" }, balance: { type: "number" }, category: { type: "string" }, annual_return_rate: { type: "number" }, monthly_delta: { type: "number" }, reason: { type: "string" } } } } } }, responses: { "200": { description: "OK" } } } },
+      "/api/ai/liability": { post: { operationId: "setLiabilityBalance", summary: "修改或新增房贷/车贷剩余本金绝对值", requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["name", "balance"], properties: { name: { type: "string" }, balance: { type: "number" }, annual_rate: { type: "number" }, remaining_months: { type: "integer" }, reason: { type: "string" } } } } } }, responses: { "200": { description: "OK" } } } },
+      "/api/ai/cashflow": { post: { operationId: "upsertCashflowRule", summary: "新增或修改收支、一次性大额支出或灵活机动项", requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["name", "amount", "direction", "frequency"], properties: { name: { type: "string" }, direction: { type: "string", enum: ["income", "expense"] }, category: { type: "string" }, amount: { type: "number" }, frequency: { type: "string", enum: ["monthly", "quarterly", "yearly", "once"] }, start_year: { type: "integer" }, end_year: { type: "integer" }, trigger_ym: { type: "string" }, is_flexible: { type: "boolean" }, note: { type: "string" } } } } } }, responses: { "200": { description: "OK" } } } },
+      "/api/ai/accrue": { post: { operationId: "applyAutoAccrue", summary: "按预设收益率与月供自动结算D1余额", requestBody: { content: { "application/json": { schema: { type: "object", properties: { months: { type: "integer" } } } } } }, responses: { "200": { description: "OK" } } } },
+      "/api/ai/project": { post: { operationId: "runScenarioProjection", summary: "运行压力测试或A/B推演对比", requestBody: { content: { "application/json": { schema: { type: "object", properties: { years: { type: "integer" }, salaryMultiplier: { type: "number" }, returnDeltaPct: { type: "number" }, loanRateDeltaPct: { type: "number" }, extraPrepay: { type: "number" }, includeFlexible: { type: "boolean" } } } } } }, responses: { "200": { description: "OK" } } } },
+      "/api/ai/share": { post: { operationId: "createShareLink", summary: "生成24小时（1天）有效只读分享链接", requestBody: { content: { "application/json": { schema: { type: "object", properties: { title: { type: "string" }, years: { type: "integer" } } } } } }, responses: { "200": { description: "OK" } } } },
     },
   };
 }
@@ -900,107 +763,182 @@ export default {
       return new Response(null, { status: 204, headers: corsHeaders(request) });
     }
 
-    // 1. OpenAPI 3.1 Schema（豆包/扣子/Gemini 直接导入）
     if (pathname === "/openapi.json" && request.method === "GET") {
       return json(buildOpenApiSpec(url.origin), 200, request);
     }
 
-    // 2. Remote MCP Server 端点
     if (pathname === "/mcp") {
-      if (request.method === "GET") {
-        return json({ ok: true, name: "xiaojia-tangduojiu-mcp", protocol: "MCP Streamable HTTP (POST JSON-RPC 2.0)" }, 200, request);
-      }
-      if (request.method === "POST") {
-        return handleMcpRequest(request, env);
+      if (request.method === "GET") return json({ ok: true, name: "xiaojia-tangduojiu-mcp", version: "2.0.0" }, 200, request);
+      if (request.method === "POST") return handleMcpRequest(request, env);
+    }
+
+    /* -------- 用户注册 / 登录（按家庭隔离，PBKDF2-SHA256 密文密码） -------- */
+    if (pathname === "/api/auth/register" && request.method === "POST") {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const username = String(body.username || "").trim();
+        const password = String(body.password || "");
+        const householdName = String(body.household_name || "").trim() || `${username}的小家`;
+
+        if (!/^[\w\u4e00-\u9fa5-]{2,24}$/.test(username)) {
+          return json({ code: 400, error: "用户名需为 2~24 位中英文、数字或下划线" }, 400, request);
+        }
+        if (password.length < 6) {
+          return json({ code: 400, error: "密码长度至少 6 位" }, 400, request);
+        }
+
+        const dup = await env.DB.prepare("SELECT id FROM users WHERE username = ?").bind(username).first();
+        if (dup) return json({ code: 409, error: "该用户名已被注册，请直接登录或换一个名字" }, 409, request);
+
+        const userId = randomId("u");
+        const householdId = randomId("hh");
+        const passwordHash = await hashPassword(password);
+        const aiToken = `xj_u_${randomHex(20)}`;
+        const aiTokenHash = await sha256Hex(aiToken);
+        const aiTokenPreview = `${aiToken.slice(0, 9)}...${aiToken.slice(-4)}`;
+        const nowIso = new Date().toISOString();
+
+        await seedNewHousehold(env.DB, householdId, householdName, body.quick_setup || null);
+        await env.DB.prepare(
+          `INSERT INTO users (id, username, password_hash, household_id, ai_token_hash, ai_token_preview, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+          .bind(userId, username, passwordHash, householdId, aiTokenHash, aiTokenPreview, nowIso, nowIso)
+          .run();
+
+        const sessionToken = await signSessionToken(
+          { uid: userId, username, hid: householdId, exp: Date.now() + SESSION_TTL_MS },
+          env.AI_API_KEY || "fallback-secret"
+        );
+
+        console.log(JSON.stringify({ message: "user registered", username, householdId }));
+        return json(
+          {
+            code: 0,
+            data: {
+              session_token: sessionToken,
+              ai_token_once: aiToken,
+              user: { id: userId, username, household_id: householdId, household_name: householdName, ai_token_preview: aiTokenPreview },
+            },
+          },
+          201,
+          request
+        );
+      } catch (err) {
+        console.error(JSON.stringify({ message: "register error", error: err.message }));
+        return json({ code: 500, error: `注册失败：${err.message}` }, 500, request);
       }
     }
 
-    // 3. AI 专用强鉴权 REST 端点（豆包/扣子/Gemini Function Calling）
+    if (pathname === "/api/auth/login" && request.method === "POST") {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const username = String(body.username || "").trim();
+        const password = String(body.password || "");
+        if (!username || !password) return json({ code: 400, error: "请输入用户名和密码" }, 400, request);
+
+        const user = await env.DB.prepare("SELECT * FROM users WHERE username = ?").bind(username).first();
+        if (!user) return json({ code: 401, error: "用户名或密码不正确" }, 401, request);
+
+        const ok = await verifyPassword(password, user.password_hash);
+        if (!ok) return json({ code: 401, error: "用户名或密码不正确" }, 401, request);
+
+        const hh = await env.DB.prepare("SELECT name FROM households WHERE id = ?").bind(user.household_id).first();
+        const sessionToken = await signSessionToken(
+          { uid: user.id, username: user.username, hid: user.household_id, exp: Date.now() + SESSION_TTL_MS },
+          env.AI_API_KEY || "fallback-secret"
+        );
+
+        return json(
+          {
+            code: 0,
+            data: {
+              session_token: sessionToken,
+              user: {
+                id: user.id,
+                username: user.username,
+                household_id: user.household_id,
+                household_name: hh?.name || `${user.username}的小家`,
+                ai_token_preview: user.ai_token_preview,
+              },
+            },
+          },
+          200,
+          request
+        );
+      } catch (err) {
+        return json({ code: 500, error: `登录失败：${err.message}` }, 500, request);
+      }
+    }
+
+    if (pathname === "/api/auth/rotate-ai-token" && request.method === "POST") {
+      const auth = await resolveAuth(request, env);
+      if (!auth.ok || auth.mode !== "session") return json({ code: 401, error: "请先登录你的账号" }, 401, request);
+      const aiToken = `xj_u_${randomHex(20)}`;
+      const aiTokenHash = await sha256Hex(aiToken);
+      const aiTokenPreview = `${aiToken.slice(0, 9)}...${aiToken.slice(-4)}`;
+      await env.DB.prepare("UPDATE users SET ai_token_hash = ?, ai_token_preview = ?, updated_at = ? WHERE id = ?")
+        .bind(aiTokenHash, aiTokenPreview, new Date().toISOString(), auth.userId)
+        .run();
+      return json({ code: 0, data: { ai_token_once: aiToken, ai_token_preview: aiTokenPreview } }, 200, request);
+    }
+
+    /* -------- AI 强鉴权 REST 端点（豆包 / 扣子 / Gemini） -------- */
     if (pathname.startsWith("/api/ai/")) {
-      const auth = await verifyApiKey(request, env);
+      const auth = await resolveAuth(request, env);
       if (!auth.ok) return json({ code: 401, error: auth.reason }, 401, request);
 
       try {
         const body = request.method === "GET" ? {} : await request.json().catch(() => ({}));
-        if (pathname === "/api/ai/overview" && request.method === "GET") {
-          const data = await executeAiAction("get_wealth_overview", { years: url.searchParams.get("years") }, env, url.origin);
-          return json({ code: 0, data }, 200, request);
-        }
-        if (pathname === "/api/ai/asset" && request.method === "POST") {
-          const data = await executeAiAction("set_asset_balance", body, env, url.origin);
-          return json({ code: 0, data }, 200, request);
-        }
-        if (pathname === "/api/ai/liability" && request.method === "POST") {
-          const data = await executeAiAction("set_liability_balance", body, env, url.origin);
-          return json({ code: 0, data }, 200, request);
-        }
-        if (pathname === "/api/ai/cashflow" && request.method === "POST") {
-          const data = await executeAiAction("upsert_cashflow_rule", body, env, url.origin);
-          return json({ code: 0, data }, 200, request);
-        }
-        if (pathname === "/api/ai/accrue" && request.method === "POST") {
-          const data = await executeAiAction("apply_auto_accrue", body, env, url.origin);
-          return json({ code: 0, data }, 200, request);
-        }
-        if (pathname === "/api/ai/project" && request.method === "POST") {
-          const data = await executeAiAction("run_scenario_projection", body, env, url.origin);
-          return json({ code: 0, data }, 200, request);
-        }
-        if (pathname === "/api/ai/share" && request.method === "POST") {
-          const data = await executeAiAction("create_share_link", body, env, url.origin);
-          return json({ code: 0, data }, 200, request);
-        }
-        return json({ code: 404, error: "AI 接口不存在" }, 404, request);
+        const map = {
+          "/api/ai/overview": "get_wealth_overview",
+          "/api/ai/asset": "set_asset_balance",
+          "/api/ai/liability": "set_liability_balance",
+          "/api/ai/cashflow": "upsert_cashflow_rule",
+          "/api/ai/accrue": "apply_auto_accrue",
+          "/api/ai/project": "run_scenario_projection",
+          "/api/ai/share": "create_share_link",
+        };
+        const action = map[pathname];
+        if (!action) return json({ code: 404, error: "AI 接口不存在" }, 404, request);
+        const args = pathname === "/api/ai/overview" ? { years: url.searchParams.get("years") } : body;
+        const data = await executeAiAction(action, args, env, url.origin, auth.householdId);
+        return json({ code: 0, data }, 200, request);
       } catch (err) {
-        console.error(JSON.stringify({ message: "ai api error", path: pathname, error: err.message }));
         return json({ code: 400, error: err.message }, 400, request);
       }
     }
 
-    // 4. 24小时有效只读分享链接读取（无需鉴权，但仅限未过期快照）
+    /* -------- 24小时只读分享读取 -------- */
     if (pathname.startsWith("/api/share/") && request.method === "GET") {
       const token = pathname.slice("/api/share/".length).trim();
-      if (!token) return json({ code: 400, error: "缺少分享口令" }, 400, request);
       const row = await env.DB.prepare("SELECT * FROM share_links WHERE token = ?").bind(token).first();
       if (!row) return json({ code: 404, error: "分享链接不存在或已过期" }, 404, request);
       if (new Date(row.expires_at).getTime() < Date.now()) {
         await env.DB.prepare("DELETE FROM share_links WHERE token = ?").bind(token).run();
         return json({ code: 410, error: "该分享链接已超过 24 小时有效期" }, 410, request);
       }
-      return json(
-        {
-          code: 0,
-          data: {
-            token: row.token,
-            title: row.title,
-            created_at: row.created_at,
-            expires_at: row.expires_at,
-            snapshot: JSON.parse(row.snapshot_json),
-          },
-        },
-        200,
-        request
-      );
+      return json({ code: 0, data: { token: row.token, title: row.title, created_at: row.created_at, expires_at: row.expires_at, snapshot: JSON.parse(row.snapshot_json) } }, 200, request);
     }
 
-    // 5. Web 前端业务 API
+    /* -------- Web 业务状态与读写 API -------- */
     if (pathname === "/api/state" && request.method === "GET") {
-      const auth = await verifyApiKey(request, env);
-      const state = await loadHouseholdState(env.DB, DEFAULT_HH);
+      const auth = await resolveAuth(request, env);
+      const hid = auth.ok ? auth.householdId : DEFAULT_HH;
+      const state = await loadHouseholdState(env.DB, hid);
       if (!state) return json({ code: 404, error: "未找到家庭档案" }, 404, request);
-      // 未鉴权访客默认返回可读体验状态（标注 unlocked: false，避免误改 D1；解锁后可实时写回 D1）
-      return json({ code: 0, unlocked: auth.ok, data: state }, 200, request);
+      let userMeta = null;
+      if (auth.ok && auth.mode === "session") {
+        const u = await env.DB.prepare("SELECT id, username, household_id, ai_token_preview FROM users WHERE id = ?").bind(auth.userId).first();
+        if (u) userMeta = { ...u, household_name: state.household.name };
+      }
+      return json({ code: 0, loggedIn: auth.ok, user: userMeta, data: state }, 200, request);
     }
 
-    if (pathname === "/api/verify" && request.method === "POST") {
-      const auth = await verifyApiKey(request, env);
-      return json({ code: auth.ok ? 0 : 401, unlocked: auth.ok, error: auth.ok ? null : auth.reason }, auth.ok ? 200 : 401, request);
-    }
-
-    // 以下 Web 写入接口同样强制校验 AI_API_KEY
     if (pathname.startsWith("/api/")) {
-      const auth = await verifyApiKey(request, env);
+      const auth = await resolveAuth(request, env);
       if (!auth.ok) return json({ code: 401, error: auth.reason }, 401, request);
+      const hid = auth.householdId;
 
       try {
         const body = request.method === "DELETE" ? {} : await request.json().catch(() => ({}));
@@ -1010,68 +948,74 @@ export default {
           await env.DB.prepare(
             `UPDATE households SET name=?, current_age=?, retire_age=?, target_age=?, inflation_rate=?, city_tier=?, updated_at=? WHERE id=?`
           )
-            .bind(
-              body.name || "小满一家",
-              Number(body.current_age || 32),
-              Number(body.retire_age || 55),
-              Number(body.target_age || 65),
-              Number(body.inflation_rate ?? 2.0),
-              body.city_tier || "新一线",
-              nowIso,
-              DEFAULT_HH
-            )
+            .bind(body.name || "我的小家", Number(body.current_age || 32), Number(body.retire_age || 55), Number(body.target_age || 65), Number(body.inflation_rate ?? 2.0), body.city_tier || "新一线", nowIso, hid)
             .run();
-          return json({ code: 0, data: await loadHouseholdState(env.DB, DEFAULT_HH) }, 200, request);
+          return json({ code: 0, data: await loadHouseholdState(env.DB, hid) }, 200, request);
+        }
+
+        // 一键重新应用新手 3 步快速向导
+        if (pathname === "/api/onboarding/apply" && request.method === "POST") {
+          await env.DB.prepare("DELETE FROM assets WHERE household_id = ?").bind(hid).run();
+          await env.DB.prepare("DELETE FROM liabilities WHERE household_id = ?").bind(hid).run();
+          await env.DB.prepare("DELETE FROM cashflows WHERE household_id = ?").bind(hid).run();
+          await env.DB.prepare("DELETE FROM households WHERE id = ?").bind(hid).run();
+          await seedNewHousehold(env.DB, hid, body.household_name || "我的小家", body);
+          return json({ code: 0, data: await loadHouseholdState(env.DB, hid) }, 200, request);
         }
 
         if (pathname === "/api/assets" && request.method === "POST") {
-          const r = await setAssetBalance(env.DB, body, "ui");
-          return json({ code: 0, data: r }, 200, request);
+          return json({ code: 0, data: await setAssetBalance(env.DB, hid, body, "ui") }, 200, request);
+        }
+        if (pathname.startsWith("/api/assets/") && request.method === "PATCH") {
+          const id = pathname.slice("/api/assets/".length);
+          return json({ code: 0, data: await setAssetBalance(env.DB, hid, { ...body, id }, "ui") }, 200, request);
         }
         if (pathname.startsWith("/api/assets/") && request.method === "DELETE") {
           const id = pathname.slice("/api/assets/".length);
-          await env.DB.prepare("DELETE FROM assets WHERE id = ? AND household_id = ?").bind(id, DEFAULT_HH).run();
+          await env.DB.prepare("DELETE FROM assets WHERE id = ? AND household_id = ?").bind(id, hid).run();
           return json({ code: 0, deleted: id }, 200, request);
         }
 
         if (pathname === "/api/liabilities" && request.method === "POST") {
-          const r = await setLiabilityBalance(env.DB, body, "ui");
-          return json({ code: 0, data: r }, 200, request);
+          return json({ code: 0, data: await setLiabilityBalance(env.DB, hid, body, "ui") }, 200, request);
+        }
+        if (pathname.startsWith("/api/liabilities/") && request.method === "PATCH") {
+          const id = pathname.slice("/api/liabilities/".length);
+          return json({ code: 0, data: await setLiabilityBalance(env.DB, hid, { ...body, id }, "ui") }, 200, request);
         }
         if (pathname.startsWith("/api/liabilities/") && request.method === "DELETE") {
           const id = pathname.slice("/api/liabilities/".length);
-          await env.DB.prepare("DELETE FROM liabilities WHERE id = ? AND household_id = ?").bind(id, DEFAULT_HH).run();
+          await env.DB.prepare("DELETE FROM liabilities WHERE id = ? AND household_id = ?").bind(id, hid).run();
           return json({ code: 0, deleted: id }, 200, request);
         }
 
         if (pathname === "/api/cashflows" && request.method === "POST") {
-          const r = await upsertCashflowRule(env.DB, body, "ui");
-          return json({ code: 0, data: r }, 200, request);
+          return json({ code: 0, data: await upsertCashflowRule(env.DB, hid, body, "ui") }, 200, request);
+        }
+        if (pathname.startsWith("/api/cashflows/") && request.method === "PATCH") {
+          const id = pathname.slice("/api/cashflows/".length);
+          return json({ code: 0, data: await upsertCashflowRule(env.DB, hid, { ...body, id }, "ui") }, 200, request);
         }
         if (pathname.startsWith("/api/cashflows/") && request.method === "DELETE") {
           const id = pathname.slice("/api/cashflows/".length);
-          await env.DB.prepare("DELETE FROM cashflows WHERE id = ? AND household_id = ?").bind(id, DEFAULT_HH).run();
+          await env.DB.prepare("DELETE FROM cashflows WHERE id = ? AND household_id = ?").bind(id, hid).run();
           return json({ code: 0, deleted: id }, 200, request);
         }
 
         if (pathname === "/api/accrue" && request.method === "POST") {
-          const r = await applyAutoAccrue(env.DB, DEFAULT_HH, body.months ?? null, "ui");
-          return json({ code: 0, data: r }, 200, request);
+          return json({ code: 0, data: await applyAutoAccrue(env.DB, hid, body.months ?? null, "ui") }, 200, request);
         }
 
         if (pathname === "/api/share" && request.method === "POST") {
-          const r = await createShareSnapshot(env.DB, url.origin, DEFAULT_HH, body.title || null, body.scenario || {});
-          return json({ code: 0, data: r }, 200, request);
+          return json({ code: 0, data: await createShareSnapshot(env.DB, url.origin, hid, body.title || null, body.scenario || {}) }, 200, request);
         }
 
         return json({ code: 404, error: "Not Found" }, 404, request);
       } catch (err) {
-        console.error(JSON.stringify({ message: "api error", path: pathname, error: err.message }));
         return json({ code: 400, error: err.message }, 400, request);
       }
     }
 
-    // 6. 静态前端资源
     return env.ASSETS.fetch(request);
   },
 };
