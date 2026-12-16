@@ -58,24 +58,24 @@
 
           <div class="kpi-grid">
             <div class="kpi-box kpi-yellow">
-              <span class="kpi-label">总资产</span>
+              <span class="kpi-label">金融总资产（仅存款/投资）</span>
               <strong class="kpi-val" id="kpiAssets">-</strong>
-              <small class="kpi-sub" id="kpiLiquid">流动 -</small>
+              <small class="kpi-sub" id="kpiLiquid">不含房/车残值</small>
             </div>
             <div class="kpi-box kpi-peach">
-              <span class="kpi-label">总负债</span>
+              <span class="kpi-label">剩余总负债</span>
               <strong class="kpi-val" id="kpiLiab">-</strong>
               <small class="kpi-sub" id="kpiMonthlyDebt">月供 -</small>
             </div>
             <div class="kpi-box kpi-matcha">
-              <span class="kpi-label">当前净资产</span>
+              <span class="kpi-label">金融净资产（存款−负债）</span>
               <strong class="kpi-val" id="kpiNetWorth">-</strong>
               <small class="kpi-sub" id="kpiDebtFree">无债年份 -</small>
             </div>
             <div class="kpi-box kpi-sky">
               <span class="kpi-label">自由躺平 (FIRE)</span>
               <strong class="kpi-val" id="kpiFire">-</strong>
-              <small class="kpi-sub" id="kpiEndNet">期末净资产 -</small>
+              <small class="kpi-sub" id="kpiEndNet">期末存款 -</small>
             </div>
           </div>
         </div>
@@ -88,16 +88,22 @@
         </div>
       </section>
 
-      <!-- 未来推演图表 + 趣味对比 -->
+      <!-- 未来推演图表 + 视图切换 -->
       <section class="card chart-section">
         <div class="section-head">
           <div>
-            <h2>📈 未来财富推演</h2>
-            <p class="section-desc">鼠标移到曲线上可看每一年净资产与人生大事件</p>
+            <h2>📈 未来金融财富可视化推演</h2>
+            <p class="section-desc">严格剔除房/车残值，聚焦真实可支配金融存款、负债清零与现金流水位</p>
           </div>
-          <div class="years-control">
-            <label for="yearsRange">看未来 <strong id="yearsVal">25</strong> 年</label>
-            <input type="range" id="yearsRange" min="5" max="40" step="1" value="25" />
+          <div class="chart-head-right">
+            <div class="view-switch" id="chartViewSwitch">
+              <button class="v-btn active" data-view="wealth">💰 存款 vs 负债</button>
+              <button class="v-btn" data-view="cashflow">📊 每年收支柱状图</button>
+            </div>
+            <div class="years-control">
+              <label for="yearsRange">看未来 <strong id="yearsVal">25</strong> 年</label>
+              <input type="range" id="yearsRange" min="5" max="40" step="1" value="25" />
+            </div>
           </div>
         </div>
 
@@ -114,18 +120,40 @@
         <div id="scenarioDiff" class="scenario-diff hidden"></div>
 
         <div class="chart-wrap">
-          <svg id="projectionSvg" class="projection-svg" viewBox="0 0 920 330" preserveAspectRatio="xMidYMid meet"></svg>
+          <svg id="projectionSvg" class="projection-svg" viewBox="0 0 920 340" preserveAspectRatio="xMidYMid meet"></svg>
           <div id="chartTooltip" class="chart-tooltip hidden"></div>
         </div>
 
-        <div class="chart-legend">
-          <span><i class="dot dot-net"></i> 净资产</span>
-          <span><i class="dot dot-assets"></i> 总资产</span>
+        <div class="chart-legend" id="chartLegend">
+          <span><i class="dot dot-assets"></i> 金融总资产（存款/投资）</span>
           <span><i class="dot dot-liab"></i> 剩余负债</span>
-          <span id="legendCompare" class="hidden"><i class="dot dot-compare"></i> 假设方案（虚线）</span>
+          <span><i class="dot dot-net"></i> 金融净资产（存款−负债）</span>
+          <span id="legendCompare" class="hidden"><i class="dot dot-compare"></i> 对比方案（虚线）</span>
         </div>
 
         <div class="milestones-wrap" id="milestonesWrap"></div>
+      </section>
+
+      <!-- 当前金融资产结构环形图 & 月度现金流拆解 -->
+      <section class="viz-split">
+        <div class="card viz-card">
+          <div class="viz-head">
+            <h3>🥧 当前金融存款结构</h3>
+            <span class="mini-tag auto" id="weightedReturnTag">加权年化 -%</span>
+          </div>
+          <div class="donut-layout">
+            <svg id="donutSvg" class="donut-svg" viewBox="0 0 180 180" width="165" height="165"></svg>
+            <div class="donut-legend" id="donutLegend"></div>
+          </div>
+        </div>
+
+        <div class="card viz-card">
+          <div class="viz-head">
+            <h3>💧 当前月度现金流拆解</h3>
+            <span class="mini-tag" id="savingRateTag">月储蓄率 -%</span>
+          </div>
+          <div id="monthlyFlowViz" class="monthly-flow-viz"></div>
+        </div>
       </section>
 
       <!-- 简洁化账本管理区（直接内联改金额） -->

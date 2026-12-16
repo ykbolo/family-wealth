@@ -184,19 +184,15 @@ async function seedNewHousehold(db, householdId, householdName, quick = null) {
   const liquidTotal = quick?.liquid_assets !== undefined ? Number(quick.liquid_assets) : 500000;
   const cashPart = Math.round(liquidTotal * 0.4);
   const fundPart = Math.max(0, liquidTotal - cashPart);
-  const propertyVal = quick?.property_value !== undefined ? Number(quick.property_value) : 2600000;
   const mortgageVal = quick?.mortgage_balance !== undefined ? Number(quick.mortgage_balance) : 1100000;
   const monthlyIncome = quick?.monthly_income !== undefined ? Number(quick.monthly_income) : 32000;
   const monthlyExpense = quick?.monthly_expense !== undefined ? Number(quick.monthly_expense) : 11000;
 
   const assetRows = [
-    [randomId("a"), householdId, "活期与稳健存款", "cash", cashPart, 2.2, 3000, 1, 1, "流动备用金", now],
+    [randomId("a"), householdId, "活期与稳健存款", "cash", cashPart, 2.2, 3000, 1, 1, "日常流动备用金", now],
     [randomId("a"), householdId, "指数基金与投资组合", "fund", fundPart, 6.8, 3000, 1, 1, "长期复利配置", now],
     [randomId("a"), householdId, "公积金账户", "provident", 80000, 1.5, 4000, 1, 1, "双边缴存可抵月供", now],
   ];
-  if (propertyVal > 0) {
-    assetRows.push([randomId("a"), householdId, "自住房产估值", "property", propertyVal, 1.0, 0, 1, 0, "自住房", now]);
-  }
   for (const r of assetRows) {
     await db
       .prepare(

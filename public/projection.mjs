@@ -18,13 +18,19 @@
 export const ASSET_CATEGORIES = {
   cash: { label: "活期/余额宝", emoji: "👛", color: "#F6C96E" },
   deposit: { label: "定存/固收", emoji: "🏦", color: "#8ECAE6" },
-  fund: { label: "基金/股票", emoji: "📈", color: "#95D5B2" },
+  fund: { label: "基金/定投", emoji: "📈", color: "#95D5B2" },
   stock: { label: "股票/期权", emoji: "🚀", color: "#74C69D" },
   gold: { label: "黄金/避险", emoji: "🪙", color: "#F4A261" },
   provident: { label: "公积金账户", emoji: "🏠", color: "#A8DADC" },
-  property: { label: "房产估值", emoji: "🏡", color: "#E9A6A6" },
-  other: { label: "其他资产", emoji: "🎁", color: "#CDB4DB" },
+  other: { label: "其他金融存款", emoji: "🎁", color: "#CDB4DB" },
 };
+
+/** 判断是否为可计入总资产的金融存款/投资（严格剔除房产与车产残值） */
+export function isFinancialAsset(asset) {
+  if (!asset) return false;
+  if (asset.category === "property" || asset.category === "vehicle") return false;
+  return Number(asset.is_liquid ?? 1) === 1;
+}
 
 export const LIABILITY_CATEGORIES = {
   mortgage_commercial: { label: "商业房贷", emoji: "🏢", color: "#E76F51" },
@@ -248,14 +254,18 @@ export function runHouseholdProjection(state, scenario = {}) {
   const includeFlexible = scenario.includeFlexible ?? true;
   const extraPrepay = Number(scenario.extraPrepay ?? 0); // 模拟立即额外提前还贷
 
-  const assets = (state.assets || []).map((a) => ({
+  const allRawAssets = (state.assets || []).map((a) => ({
     ...a,
     balance: Math.max(0, Number(a.balance || 0)),
     annual_return_rate: Number(a.annual_return_rate || 0),
     monthly_delta: Number(a.monthly_delta || 0),
     auto_accrue: Number(a.auto_accrue ?? 1),
-    is_liquid: Number(a.is_liquid ?? 1),
+    is_liquid: isFinancialAsset(a) ? 1 : 0,
   }));
+
+  // 严格剔除房产/车产残值，仅以金融存款/理财/基金/黄金/公积金作为总资产维度
+  const assets = allRawAssets.filter((a) => a.is_liquid === 1);
+  const excludedFixedAssets = allRawAssets.filter((a) => a.is_liquid === 0).reduce((s, a) => s + a.balance, 0);
 
   const liabilities = (state.liabilities || []).map((l) => ({
     ...l,
@@ -266,10 +276,10 @@ export function runHouseholdProjection(state, scenario = {}) {
     auto_accrue: Number(l.auto_accrue ?? 1),
   }));
 
-  // 如果模拟立即提前还贷，从流动资产扣并抵扣最高利率负债
+  // 如果模拟立即提前还贷，从低收益存款池扣并抵扣最高利率负债
   if (extraPrepay > 0) {
     let toPay = extraPrepay;
-    const liquidList = assets.filter((a) => a.is_liquid === 1).sort((a, b) => a.annual_return_rate - b.annual_return_rate);
+    const liquidList = [...assets].sort((a, b) => a.annual_return_rate - b.annual_return_rate);
     let actualPaid = 0;
     for (const a of liquidList) {
       const take = Math.min(a.balance, toPay);
@@ -290,17 +300,53 @@ export function runHouseholdProjection(state, scenario = {}) {
 
   const cashflows = (state.cashflows || []).filter((cf) => includeFlexible || Number(cf.is_flexible) !== 1);
 
-  // 当前快照指标
+  // 当前快照指标（纯金融存款总资产维度，不含房/车残值）
   const initTotalAssets = assets.reduce((s, a) => s + a.balance, 0);
-  const initLiquidAssets = assets.filter((a) => a.is_liquid === 1).reduce((s, a) => s + a.balance, 0);
+  const initLiquidAssets = initTotalAssets;
   const initLiabilities = liabilities.reduce((s, l) => s + l.balance, 0);
   const initNetWorth = initTotalAssets - initLiabilities;
 
-  // 当前月供总额
+  // 加权平均预期年化收益率
+  const weightedReturnPct = initTotalAssets > 0
+    ? Number((assets.reduce((s, a) => s + a.balance * a.annual_return_rate, 0) / initTotalAssets).toFixed(2))
+    : 0;
+
+  // 金融资产构成占比（供环形图使用）
+  const assetBreakdown = [];
+  const catMap = new Map();
+  for (const a of assets) {
+    const meta = ASSET_CATEGORIES[a.category] || ASSET_CATEGORIES.other;
+    const prev = catMap.get(a.category) || { category: a.category, label: meta.label, emoji: meta.emoji, color: meta.color, amount: 0 };
+    prev.amount += a.balance;
+    catMap.set(a.category, prev);
+  }
+  for (const item of catMap.values()) {
+    if (item.amount > 0) {
+      assetBreakdown.push({
+        ...item,
+        amount: Math.round(item.amount),
+        pct: initTotalAssets > 0 ? Number(((item.amount / initTotalAssets) * 100).toFixed(1)) : 0,
+      });
+    }
+  }
+  assetBreakdown.sort((a, b) => b.amount - a.amount);
+
+  // 当前月均收入、月均非房贷支出、月供（供月度现金流拆解条使用）
   const initMonthlyDebt = liabilities.reduce(
     (s, l) => s + calcMonthlyLoanStep(l.balance, l.annual_rate, l.remaining_months, l.repayment_method).payment,
     0
   );
+  let initMonthlyIncome = 0;
+  let initMonthlyExpense = 0;
+  for (const cf of cashflows) {
+    if (cf.frequency === "once" || cf.category === "prepay_mortgage") continue;
+    const sy = Number(cf.start_year || startYear);
+    const ey = cf.end_year ? Number(cf.end_year) : 2100;
+    if (startYear < sy || startYear > ey) continue;
+    const perMonth = cf.frequency === "monthly" ? cf.amount : cf.frequency === "quarterly" ? cf.amount / 3 : cf.amount / 12;
+    if (cf.direction === "income") initMonthlyIncome += perMonth;
+    else initMonthlyExpense += perMonth;
+  }
 
   // 立刻躺平测算
   const lieFlat = simulateImmediateLieFlat(assets, liabilities, cashflows, { startYear, startMonth });
@@ -311,6 +357,7 @@ export function runHouseholdProjection(state, scenario = {}) {
   let fireAge = null;
   let deficitYear = null;
   let debtFreeYear = initLiabilities <= 0 ? startYear : null;
+  let netPositiveYear = initNetWorth >= 0 ? startYear : null;
 
   const totalMonths = years * 12;
   let yearIncome = 0;
@@ -408,15 +455,18 @@ export function runHouseholdProjection(state, scenario = {}) {
     // 每年末（12月或最后一月）记录年度节点
     if (month === 12 || m === totalMonths - 1) {
       const totalAssets = assets.reduce((s, a) => s + a.balance, 0);
-      const liquidAssets = assets.filter((a) => a.is_liquid === 1).reduce((s, a) => s + a.balance, 0);
       const totalLiabilities = liabilities.reduce((s, l) => s + l.balance, 0);
       const netWorth = totalAssets - totalLiabilities;
 
+      if (netPositiveYear === null && netWorth >= 0) {
+        netPositiveYear = year;
+        milestones.push({ year, age, type: "good", emoji: "💎", label: "金融存款首次覆盖全部剩余贷款，净资产转正！" });
+      }
       if (debtFreeYear === null && totalLiabilities <= 100) {
         debtFreeYear = year;
         milestones.push({ year, age, type: "good", emoji: "🎉", label: "全部贷款清零，正式无债一身轻！" });
       }
-      if (fireYear === null && yearPassiveIncome >= (yearExpense + yearDebtPayment) && liquidAssets > 0) {
+      if (fireYear === null && yearPassiveIncome >= (yearExpense + yearDebtPayment) && totalAssets > 0) {
         fireYear = year;
         fireAge = age;
         milestones.push({ year, age, type: "fire", emoji: "🏝️", label: `被动收益覆盖全家开销，解锁自由躺平！` });
@@ -426,12 +476,13 @@ export function runHouseholdProjection(state, scenario = {}) {
         year,
         age,
         totalAssets: Math.round(totalAssets),
-        liquidAssets: Math.round(liquidAssets),
-        propertyAssets: Math.round(totalAssets - liquidAssets),
+        liquidAssets: Math.round(totalAssets),
         totalLiabilities: Math.round(totalLiabilities),
         netWorth: Math.round(netWorth),
         yearIncome: Math.round(yearIncome),
         yearExpense: Math.round(yearExpense + yearDebtPayment),
+        yearDebtPayment: Math.round(yearDebtPayment),
+        yearSurplus: Math.round(yearIncome - (yearExpense + yearDebtPayment)),
         yearPassiveIncome: Math.round(yearPassiveIncome),
         events: yearEvents,
       });
@@ -455,16 +506,23 @@ export function runHouseholdProjection(state, scenario = {}) {
       retireAge: Number(hh.retire_age || 55),
       initTotalAssets: Math.round(initTotalAssets),
       initLiquidAssets: Math.round(initLiquidAssets),
+      excludedFixedAssets: Math.round(excludedFixedAssets),
       initLiabilities: Math.round(initLiabilities),
       initNetWorth: Math.round(initNetWorth),
       initMonthlyDebt: Math.round(initMonthlyDebt),
+      initMonthlyIncome: Math.round(initMonthlyIncome),
+      initMonthlyExpense: Math.round(initMonthlyExpense),
+      weightedReturnPct,
+      assetBreakdown,
       lieFlat,
       fireYear,
       fireAge,
       fireYearsLeft,
       debtFreeYear,
+      netPositiveYear,
       deficitYear,
       endNetWorth: endPoint.netWorth,
+      endTotalAssets: endPoint.totalAssets,
       projectionYears: years,
       rank,
     },

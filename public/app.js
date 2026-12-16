@@ -27,6 +27,7 @@ let currentUser = null; // { id, username, household_id, household_name, ai_toke
 let readOnlyShare = null;
 let projectionYears = 25;
 let activeScenario = "base";
+let activeChartView = "wealth"; // 'wealth' | 'cashflow'
 let lastBaseProj = null;
 let pendingWizardData = null;
 
@@ -204,13 +205,17 @@ function renderAll() {
   $("rankTagline").textContent = s.rank.tagline;
 
   $("kpiAssets").textContent = fmtMoney(s.initTotalAssets);
-  $("kpiLiquid").textContent = `流动 ${fmtMoney(s.initLiquidAssets)}`;
+  $("kpiLiquid").textContent = `不含房/车残值 · 年化 ${s.weightedReturnPct}%`;
   $("kpiLiab").textContent = fmtMoney(s.initLiabilities);
   $("kpiMonthlyDebt").textContent = `月供约 ${fmtMoney(s.initMonthlyDebt)}`;
   $("kpiNetWorth").textContent = fmtMoney(s.initNetWorth);
-  $("kpiDebtFree").textContent = s.debtFreeYear ? `${s.debtFreeYear} 年无债` : `${projectionYears} 年内仍有贷`;
+  $("kpiDebtFree").textContent = s.netPositiveYear && s.initNetWorth < 0
+    ? `预计 ${s.netPositiveYear} 年存款超负债`
+    : s.debtFreeYear
+    ? `${s.debtFreeYear} 年无债`
+    : `${projectionYears} 年内仍有贷`;
   $("kpiFire").textContent = s.fireYear ? `${s.fireYear} 年 (${s.fireAge}岁)` : `>${projectionYears} 年`;
-  $("kpiEndNet").textContent = `${projectionYears}年后 ${fmtMoney(s.endNetWorth)}`;
+  $("kpiEndNet").textContent = `${projectionYears}年后存款 ${fmtMoney(s.endTotalAssets)}`;
 
   const diffEl = $("scenarioDiff");
   if (compareProj) {
@@ -230,7 +235,12 @@ function renderAll() {
 
   $("btnAccrue").classList.toggle("hidden", !isOnReality() || Boolean(readOnlyShare));
 
-  renderChart(baseProj, compareProj);
+  if (activeChartView === "cashflow") {
+    renderCashflowBarChart(baseProj);
+  } else {
+    renderChart(baseProj, compareProj);
+  }
+  renderDonutAndMonthlyFlow(baseProj);
   renderMilestones(baseProj);
   renderAssets();
   renderLiabilities();
@@ -414,10 +424,17 @@ async function deleteActivePlan() {
 
 function renderChart(baseProj, compareProj) {
   const svg = $("projectionSvg");
-  const W = 920, H = 330;
-  const pad = { top: 22, right: 24, bottom: 36, left: 72 };
+  const W = 920, H = 340;
+  const pad = { top: 24, right: 26, bottom: 38, left: 76 };
   const innerW = W - pad.left - pad.right;
   const innerH = H - pad.top - pad.bottom;
+
+  $("chartLegend").innerHTML = `
+    <span><i class="dot dot-assets"></i> 金融总资产（存款/投资）</span>
+    <span><i class="dot dot-liab"></i> 剩余负债</span>
+    <span><i class="dot dot-net"></i> 金融净资产（存款−负债）</span>
+    ${compareProj ? `<span><i class="dot dot-compare"></i> ${activeScenario === "base" && !isOnReality() ? "现实账本净资产（虚线）" : "假设方案净资产（虚线）"}</span>` : ""}
+  `;
 
   const pts = baseProj.timeline;
   const cPts = compareProj ? compareProj.timeline : [];
@@ -431,7 +448,8 @@ function renderChart(baseProj, compareProj) {
   const yOf = (v) => pad.top + innerH - ((v - minVal) / (maxVal - minVal || 1)) * innerH;
   const toPath = (arr, fn) => arr.map((p, i) => `${i === 0 ? "M" : "L"}${xOf(i).toFixed(1)},${yOf(fn(p)).toFixed(1)}`).join(" ");
 
-  const netArea = `${toPath(pts, (p) => p.netWorth)} L${xOf(pts.length - 1).toFixed(1)},${yOf(0).toFixed(1)} L${xOf(0).toFixed(1)},${yOf(0).toFixed(1)} Z`;
+  const zeroY = yOf(0);
+  const assetsArea = `${toPath(pts, (p) => p.totalAssets)} L${xOf(pts.length - 1).toFixed(1)},${zeroY.toFixed(1)} L${xOf(0).toFixed(1)},${zeroY.toFixed(1)} Z`;
 
   let grid = "";
   for (let i = 0; i <= 4; i++) {
@@ -441,26 +459,34 @@ function renderChart(baseProj, compareProj) {
     grid += `<text x="${pad.left - 8}" y="${y + 4}" text-anchor="end" font-size="11.5" fill="#847266" font-weight="700">${fmtMoney(v)}</text>`;
   }
 
+  // 清晰标出 ¥0 零轴线（金融净值正负分界线）
+  const zeroLine = `<line x1="${pad.left}" y1="${zeroY}" x2="${W - pad.right}" y2="${zeroY}" stroke="#4a3b32" stroke-width="1.8" stroke-opacity="0.45"/>
+    <text x="${W - pad.right - 2}" y="${zeroY - 5}" text-anchor="end" font-size="11" fill="#847266" font-weight="800">¥0 零轴</text>`;
+
   let xLabels = "";
   const step = Math.max(1, Math.ceil(pts.length / 8));
   pts.forEach((p, i) => {
     if (i % step === 0 || i === pts.length - 1) {
-      xLabels += `<text x="${xOf(i)}" y="${H - 10}" text-anchor="middle" font-size="11.5" fill="#847266" font-weight="700">${p.year}(${p.age}岁)</text>`;
+      xLabels += `<text x="${xOf(i)}" y="${H - 11}" text-anchor="middle" font-size="11.5" fill="#847266" font-weight="700">${p.year}(${p.age}岁)</text>`;
     }
   });
 
   let dots = "";
   pts.forEach((p, i) => {
-    if (p.events?.length) dots += `<circle cx="${xOf(i)}" cy="${yOf(p.netWorth)}" r="5" fill="#eadcf8" stroke="#4a3b32" stroke-width="2"/>`;
+    if (p.events?.length) dots += `<circle cx="${xOf(i)}" cy="${yOf(p.totalAssets)}" r="5.5" fill="#eadcf8" stroke="#4a3b32" stroke-width="2"/>`;
+    if (baseProj.summary.netPositiveYear && p.year === baseProj.summary.netPositiveYear && baseProj.summary.initNetWorth < 0) {
+      dots += `<circle cx="${xOf(i)}" cy="${yOf(p.netWorth)}" r="6" fill="#ffe8a3" stroke="#4a3b32" stroke-width="2.2"/>`;
+    }
   });
 
   svg.innerHTML = `
-    <defs><linearGradient id="netGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#95d5b2" stop-opacity="0.45"/><stop offset="100%" stop-color="#95d5b2" stop-opacity="0.02"/></linearGradient></defs>
+    <defs><linearGradient id="assetGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#f4b942" stop-opacity="0.32"/><stop offset="100%" stop-color="#f4b942" stop-opacity="0.02"/></linearGradient></defs>
     ${grid}
-    <path d="${netArea}" fill="url(#netGrad)"/>
-    <path d="${toPath(pts, (p) => p.totalAssets)}" fill="none" stroke="#f4b942" stroke-width="2.5" stroke-linecap="round"/>
-    <path d="${toPath(pts, (p) => p.totalLiabilities)}" fill="none" stroke="#e76f51" stroke-width="2.3" stroke-linecap="round"/>
-    <path d="${toPath(pts, (p) => p.netWorth)}" fill="none" stroke="#4c9a6e" stroke-width="3.3" stroke-linecap="round"/>
+    ${zeroLine}
+    <path d="${assetsArea}" fill="url(#assetGrad)"/>
+    <path d="${toPath(pts, (p) => p.totalAssets)}" fill="none" stroke="#e6a229" stroke-width="3.2" stroke-linecap="round"/>
+    <path d="${toPath(pts, (p) => p.totalLiabilities)}" fill="none" stroke="#e76f51" stroke-width="2.6" stroke-linecap="round"/>
+    <path d="${toPath(pts, (p) => p.netWorth)}" fill="none" stroke="#4c9a6e" stroke-width="3.4" stroke-linecap="round"/>
     ${compareProj ? `<path d="${toPath(cPts, (p) => p.netWorth)}" fill="none" stroke="#6b7fd7" stroke-width="2.8" stroke-dasharray="7 5" stroke-linecap="round"/>` : ""}
     ${dots}
     <line id="hoverGuide" x1="0" y1="${pad.top}" x2="0" y2="${H - pad.bottom}" stroke="#4a3b32" stroke-width="1.2" stroke-dasharray="3 3" opacity="0"/>
@@ -483,10 +509,11 @@ function renderChart(baseProj, compareProj) {
     const evText = p.events?.length ? `<div style="margin-top:3px;color:#ffe8a3;">📌 ${p.events.map((ev) => `${ev.name} ${ev.direction === "income" ? "+" : "-"}${fmtMoney(ev.amount)}`).join(" / ")}</div>` : "";
     tooltip.innerHTML = `
       <div style="font-weight:800;margin-bottom:3px;">${p.year} 年 · ${p.age} 岁</div>
-      <div>🌿 净资产：<strong>${fmtMoney(p.netWorth)}</strong></div>
-      <div>💰 总资产：${fmtMoney(p.totalAssets)}</div>
+      <div>💰 金融总资产：<strong>${fmtMoney(p.totalAssets)}</strong></div>
       <div>🏠 剩余负债：${fmtMoney(p.totalLiabilities)}</div>
-      ${cp ? `<div style="color:#b8c7ff;">🧪 假设净资产：<strong>${fmtMoney(cp.netWorth)}</strong></div>` : ""}
+      <div>🌿 金融净资产：<strong>${fmtMoney(p.netWorth)}</strong></div>
+      <div>✨ 年被动收益：${fmtMoney(p.yearPassiveIncome)}</div>
+      ${cp ? `<div style="color:#b8c7ff;margin-top:2px;">🔮 对比净资产：<strong>${fmtMoney(cp.netWorth)}</strong></div>` : ""}
       ${evText}
     `;
     tooltip.classList.remove("hidden");
@@ -495,6 +522,160 @@ function renderChart(baseProj, compareProj) {
     tooltip.style.top = "12px";
   };
   svg.onmouseleave = () => { guide.setAttribute("opacity", "0"); tooltip.classList.add("hidden"); };
+}
+
+/** 视图 2：逐年收支现金流柱状图（收入 vs 支出含月供与一次性大额支付） */
+function renderCashflowBarChart(baseProj) {
+  const svg = $("projectionSvg");
+  const W = 920, H = 340;
+  const pad = { top: 24, right: 26, bottom: 38, left: 76 };
+  const innerW = W - pad.left - pad.right;
+  const innerH = H - pad.top - pad.bottom;
+
+  $("chartLegend").innerHTML = `
+    <span><i class="dot dot-net"></i> 年总收入（含工资/奖金）</span>
+    <span><i class="dot dot-liab"></i> 年总支出（含月供与一次性大额支付）</span>
+    <span><i class="dot dot-assets"></i> 年被动投资收益</span>
+  `;
+
+  const pts = baseProj.timeline;
+  if (!pts.length) { svg.innerHTML = ""; return; }
+
+  const maxVal = Math.max(100000, ...pts.flatMap((p) => [p.yearIncome, p.yearExpense])) * 1.12;
+  const yOf = (v) => pad.top + innerH - (v / (maxVal || 1)) * innerH;
+  const slotW = innerW / pts.length;
+  const barW = Math.max(4, Math.min(16, slotW * 0.36));
+
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const v = (maxVal * i) / 4;
+    const y = yOf(v);
+    grid += `<line x1="${pad.left}" y1="${y}" x2="${W - pad.right}" y2="${y}" stroke="#eadfce" stroke-dasharray="4 4" stroke-width="1.2"/>`;
+    grid += `<text x="${pad.left - 8}" y="${y + 4}" text-anchor="end" font-size="11.5" fill="#847266" font-weight="700">${fmtMoney(v)}</text>`;
+  }
+
+  let bars = "";
+  let xLabels = "";
+  const step = Math.max(1, Math.ceil(pts.length / 8));
+  pts.forEach((p, i) => {
+    const cx = pad.left + slotW * (i + 0.5);
+    const incY = yOf(p.yearIncome);
+    const expY = yOf(p.yearExpense);
+    const baseY = pad.top + innerH;
+    bars += `<rect x="${(cx - barW - 1).toFixed(1)}" y="${incY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, baseY - incY).toFixed(1)}" rx="3" fill="#74c69d" stroke="#4a3b32" stroke-width="1.2"/>`;
+    bars += `<rect x="${(cx + 1).toFixed(1)}" y="${expY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, baseY - expY).toFixed(1)}" rx="3" fill="#f29479" stroke="#4a3b32" stroke-width="1.2"/>`;
+    if (p.events?.length) {
+      bars += `<circle cx="${cx.toFixed(1)}" cy="${Math.min(incY, expY) - 8}" r="4.5" fill="#eadcf8" stroke="#4a3b32" stroke-width="1.5"/>`;
+    }
+    if (i % step === 0 || i === pts.length - 1) {
+      xLabels += `<text x="${cx}" y="${H - 11}" text-anchor="middle" font-size="11.5" fill="#847266" font-weight="700">${p.year}(${p.age}岁)</text>`;
+    }
+  });
+
+  svg.innerHTML = `${grid}${bars}<line id="hoverGuide" x1="0" y1="${pad.top}" x2="0" y2="${H - pad.bottom}" stroke="#4a3b32" stroke-width="1.2" stroke-dasharray="3 3" opacity="0"/>${xLabels}`;
+
+  const tooltip = $("chartTooltip");
+  const guide = svg.querySelector("#hoverGuide");
+  svg.onmousemove = (e) => {
+    const rect = svg.getBoundingClientRect();
+    const relX = ((e.clientX - rect.left) / rect.width) * W;
+    const idx = Math.max(0, Math.min(pts.length - 1, Math.floor((relX - pad.left) / slotW)));
+    const p = pts[idx];
+    if (!p) return;
+    const cx = pad.left + slotW * (idx + 0.5);
+    guide.setAttribute("x1", cx);
+    guide.setAttribute("x2", cx);
+    guide.setAttribute("opacity", "0.55");
+    const evText = p.events?.length ? `<div style="margin-top:3px;color:#ffe8a3;">📌 ${p.events.map((ev) => `${ev.name} ${ev.direction === "income" ? "+" : "-"}${fmtMoney(ev.amount)}`).join(" / ")}</div>` : "";
+    tooltip.innerHTML = `
+      <div style="font-weight:800;margin-bottom:3px;">${p.year} 年 · ${p.age} 岁收支</div>
+      <div>💚 年总收入：<strong>${fmtMoney(p.yearIncome)}</strong></div>
+      <div>🧡 年总支出：<strong>${fmtMoney(p.yearExpense)}</strong>（含月供 ${fmtMoney(p.yearDebtPayment)}）</div>
+      <div>${p.yearSurplus >= 0 ? "🎉 当年净结余" : "🚨 当年净赤字"}：<strong>${p.yearSurplus >= 0 ? "+" : ""}${fmtMoney(p.yearSurplus)}</strong></div>
+      <div>✨ 年被动投资收益：${fmtMoney(p.yearPassiveIncome)}</div>
+      ${evText}
+    `;
+    tooltip.classList.remove("hidden");
+    const leftPct = (cx / W) * 100;
+    tooltip.style.left = leftPct > 65 ? `${leftPct - 28}%` : `${leftPct + 3}%`;
+    tooltip.style.top = "12px";
+  };
+  svg.onmouseleave = () => { guide.setAttribute("opacity", "0"); tooltip.classList.add("hidden"); };
+}
+
+/** 视图 3：当前金融存款结构环形图 & 月度现金流拆解条 */
+function renderDonutAndMonthlyFlow(baseProj) {
+  const s = baseProj.summary;
+  $("weightedReturnTag").textContent = `综合年化 ${s.weightedReturnPct}%`;
+
+  const svg = $("donutSvg");
+  const legend = $("donutLegend");
+  const items = s.assetBreakdown || [];
+
+  if (!items.length || s.initTotalAssets <= 0) {
+    svg.innerHTML = `<circle cx="90" cy="90" r="62" fill="none" stroke="#eadfce" stroke-width="24"/><text x="90" y="95" text-anchor="middle" font-size="13" fill="#847266" font-weight="700">暂无存款</text>`;
+    legend.innerHTML = `<div style="font-size:12.5px;color:#847266;">请先在下方录入活期、定存或基金资产</div>`;
+  } else {
+    const r = 62;
+    const C = 2 * Math.PI * r;
+    let offset = 0;
+    const rings = items
+      .map((it) => {
+        const len = (it.amount / s.initTotalAssets) * C;
+        const el = `<circle cx="90" cy="90" r="${r}" fill="none" stroke="${it.color}" stroke-width="24" stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 90 90)"/>`;
+        offset += len;
+        return el;
+      })
+      .join("");
+    svg.innerHTML = `
+      ${rings}
+      <circle cx="90" cy="90" r="48" fill="#fffdf9" stroke="#4a3b32" stroke-width="2"/>
+      <circle cx="90" cy="90" r="74" fill="none" stroke="#4a3b32" stroke-width="2"/>
+      <text x="90" y="84" text-anchor="middle" font-size="11.5" fill="#847266" font-weight="700">金融总资产</text>
+      <text x="90" y="106" text-anchor="middle" font-size="17" fill="#4a3b32" font-weight="900">${fmtMoney(s.initTotalAssets)}</text>
+    `;
+    legend.innerHTML = items
+      .map(
+        (it) => `<div class="donut-item">
+          <span class="donut-left"><i class="donut-swatch" style="background:${it.color}"></i>${it.emoji} ${escapeHtml(it.label)}</span>
+          <span>${fmtMoney(it.amount)} <small style="color:#847266;">(${it.pct}%)</small></span>
+        </div>`
+      )
+      .join("");
+  }
+
+  // 月度现金流拆解
+  const inc = Math.max(0, s.initMonthlyIncome || 0);
+  const debt = Math.max(0, s.initMonthlyDebt || 0);
+  const exp = Math.max(0, s.initMonthlyExpense || 0);
+  const surplus = inc - debt - exp;
+  const saveRate = inc > 0 ? Math.round((surplus / inc) * 100) : 0;
+
+  const rateTag = $("savingRateTag");
+  rateTag.textContent = surplus >= 0 ? `月储蓄率 ${saveRate}%` : `月缺口 ${fmtMoney(-surplus)}`;
+  rateTag.className = `mini-tag ${surplus >= 0 ? "auto" : "debt"}`;
+
+  const totalBase = Math.max(1, inc, debt + exp);
+  const debtPct = Math.min(100, (debt / totalBase) * 100);
+  const expPct = Math.min(100 - debtPct, (exp / totalBase) * 100);
+  const surPct = surplus > 0 ? Math.max(0, 100 - debtPct - expPct) : 0;
+
+  $("monthlyFlowViz").innerHTML = `
+    <div class="flow-bar-track" title="房贷车贷月供 / 日常年付摊销开销 / 月结余">
+      <div class="flow-seg" style="width:${debtPct.toFixed(1)}%;background:#f29479;"></div>
+      <div class="flow-seg" style="width:${expPct.toFixed(1)}%;background:#ffe07d;"></div>
+      <div class="flow-seg" style="width:${surPct.toFixed(1)}%;background:#74c69d;"></div>
+    </div>
+    <div class="flow-rows">
+      <div class="flow-row"><span>💰 折合月均总收入</span><strong style="color:#4c9a6e;">+${fmtMoney(inc)}</strong></div>
+      <div class="flow-row"><span>🏠 每月房贷 / 车贷月供</span><strong style="color:#e26d5a;">-${fmtMoney(debt)}</strong></div>
+      <div class="flow-row"><span>🛍️ 月均生活 / 养娃 / 保险开销</span><strong style="color:#b87d2e;">-${fmtMoney(exp)}</strong></div>
+      <div class="flow-row" style="background:${surplus >= 0 ? "#e1f4e7" : "#ffd8d4"};border-color:#4a3b32;">
+        <span>${surplus >= 0 ? "🌱 每月可攒下（净结余）" : "🚨 每月现金流缺口"}</span>
+        <strong>${surplus >= 0 ? "+" : ""}${fmtMoney(surplus)}/月</strong>
+      </div>
+    </div>
+  `;
 }
 
 function renderMilestones(proj) {
@@ -850,14 +1031,14 @@ function openWizardModal(step = 1, draft = null) {
     };
   } else if (step === 2) {
     openModal(
-      "✨ 新手引导 (2/3) · 盘点核心家底",
+      "✨ 新手引导 (2/3) · 盘点金融存款与收支",
       `${dots}
+      <p style="font-size:12px;color:#847266;margin:0 0 10px;">仅统计真实可支配的存款与投资（不含自住房与车产残值），算出来更真实靠谱。</p>
       <form id="wForm2" class="form-grid">
-        <div class="form-field"><label>流动存款+基金（万元）</label><input name="liquid_wan" type="number" step="5" min="0" value="${d.liquid_wan}"/></div>
-        <div class="form-field"><label>自住房估值（万元，无房填0）</label><input name="property_wan" type="number" step="10" min="0" value="${d.property_wan}"/></div>
+        <div class="form-field"><label>存款 + 基金理财合计（万元）</label><input name="liquid_wan" type="number" step="5" min="0" value="${d.liquid_wan}"/></div>
         <div class="form-field"><label>房贷/车贷剩余本金（万元）</label><input name="mortgage_wan" type="number" step="5" min="0" value="${d.mortgage_wan}"/></div>
         <div class="form-field"><label>家庭税后月收入（元）</label><input name="monthly_income" type="number" step="1000" min="0" value="${d.monthly_income}"/></div>
-        <div class="form-field full"><label>每月日常开销（元，不含房贷）</label><input name="monthly_expense" type="number" step="500" min="0" value="${d.monthly_expense}"/></div>
+        <div class="form-field"><label>每月日常开销（元，不含月供）</label><input name="monthly_expense" type="number" step="500" min="0" value="${d.monthly_expense}"/></div>
         <div class="form-field full form-actions">
           <button type="button" class="btn" id="wPrev">← 上一步</button>
           <button type="submit" class="btn btn-matcha">算出我的躺平报告 →</button>
@@ -869,7 +1050,6 @@ function openWizardModal(step = 1, draft = null) {
       e.preventDefault();
       const fd = new FormData(e.target);
       d.liquid_wan = Number(fd.get("liquid_wan") || 0);
-      d.property_wan = Number(fd.get("property_wan") || 0);
       d.mortgage_wan = Number(fd.get("mortgage_wan") || 0);
       d.monthly_income = Number(fd.get("monthly_income") || 0);
       d.monthly_expense = Number(fd.get("monthly_expense") || 0);
@@ -881,7 +1061,6 @@ function openWizardModal(step = 1, draft = null) {
       current_age: d.current_age,
       retire_age: d.retire_age,
       liquid_assets: Math.round(d.liquid_wan * 10000),
-      property_value: Math.round(d.property_wan * 10000),
       mortgage_balance: Math.round(d.mortgage_wan * 10000),
       monthly_income: Math.round(d.monthly_income),
       monthly_expense: Math.round(d.monthly_expense),
@@ -939,7 +1118,6 @@ function buildLocalStateFromQuick(q) {
     { id: "la1", name: "活期与稳健存款", category: "cash", balance: cashPart, annual_return_rate: 2.2, monthly_delta: 3000, auto_accrue: 1, is_liquid: 1, note: "流动备用金" },
     { id: "la2", name: "指数基金与投资组合", category: "fund", balance: fundPart, annual_return_rate: 6.8, monthly_delta: 3000, auto_accrue: 1, is_liquid: 1, note: "长期复利" },
   ];
-  if (q.property_value > 0) assets.push({ id: "la3", name: "自住房产估值", category: "property", balance: q.property_value, annual_return_rate: 1.0, monthly_delta: 0, auto_accrue: 1, is_liquid: 0, note: "自住房" });
   const liabilities = q.mortgage_balance > 0
     ? [{ id: "ll1", name: "家庭房贷 (LPR)", category: "mortgage_commercial", balance: q.mortgage_balance, annual_rate: 3.25, remaining_months: 240, repayment_method: "equal_payment", auto_accrue: 1, note: "等额本息" }]
     : [];
@@ -1089,8 +1267,7 @@ function openAssetModal(item = null) {
       <div class="form-field"><label>余额（元）</label><input name="balance" type="number" step="100" required value="${item?.balance ?? 100000}"/></div>
       <div class="form-field"><label>预期年化（%）</label><input name="annual_return_rate" type="number" step="0.1" value="${item?.annual_return_rate ?? 3.0}"/></div>
       <div class="form-field"><label>每月自动定投/增减（元）</label><input name="monthly_delta" type="number" step="100" value="${item?.monthly_delta ?? 0}"/></div>
-      <div class="form-field"><label>流动资产（计入躺平池）</label><select name="is_liquid"><option value="1" ${(item?.is_liquid ?? 1) == 1 ? "selected" : ""}>是</option><option value="0" ${item?.is_liquid == 0 ? "selected" : ""}>否（如自住房）</option></select></div>
-      <div class="form-field"><label>参与自动演进</label><select name="auto_accrue"><option value="1" ${(item?.auto_accrue ?? 1) == 1 ? "selected" : ""}>是</option><option value="0" ${item?.auto_accrue == 0 ? "selected" : ""}>否</option></select></div>
+      <div class="form-field"><label>参与自动演进</label><select name="auto_accrue"><option value="1" ${(item?.auto_accrue ?? 1) == 1 ? "selected" : ""}>是（按月复利/定投）</option><option value="0" ${item?.auto_accrue == 0 ? "selected" : ""}>否</option></select></div>
       <div class="form-field full"><label>备注</label><input name="note" value="${escapeHtml(item?.note || "")}"/></div>
       <div class="form-field full form-actions"><button type="button" class="btn" id="cancelM">取消</button><button type="submit" class="btn btn-matcha">保存</button></div>
     </form>`
@@ -1102,7 +1279,7 @@ function openAssetModal(item = null) {
     await saveItem("assets", {
       id: item?.id, name: fd.get("name"), category: fd.get("category"), balance: Number(fd.get("balance")),
       annual_return_rate: Number(fd.get("annual_return_rate")), monthly_delta: Number(fd.get("monthly_delta")),
-      auto_accrue: fd.get("auto_accrue") === "1", is_liquid: fd.get("is_liquid") === "1", note: fd.get("note"),
+      auto_accrue: fd.get("auto_accrue") === "1", is_liquid: true, note: fd.get("note"),
     });
   };
 }
@@ -1392,6 +1569,15 @@ function bindEvents() {
   $("btnAddCf").onclick = () => openCfModal(null);
 
   $("yearsRange").oninput = (e) => { projectionYears = Number(e.target.value); $("yearsVal").textContent = projectionYears; renderAll(); };
+
+  $("chartViewSwitch").querySelectorAll(".v-btn").forEach((btn) => {
+    btn.onclick = () => {
+      $("chartViewSwitch").querySelectorAll(".v-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      activeChartView = btn.dataset.view;
+      renderAll();
+    };
+  });
 
   $("scenarioBar").querySelectorAll(".chip").forEach((btn) => {
     btn.onclick = () => {
